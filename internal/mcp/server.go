@@ -135,7 +135,9 @@ func (s *Server) Run(ctx context.Context) error {
 // socket is down. ping is the health check (it is itself designed to
 // report paired/connected false); pairing_start and pairing_complete drive
 // the link flow; cache_sync_status reports when the last event arrived,
-// which is exactly the diagnostic wanted during a disconnection.
+// which is exactly the diagnostic wanted during a disconnection;
+// session_close must work on a session that never paired, since closing an
+// abandoned unpaired session is one of its main uses.
 //
 // Exemption is by name rather than per-tool flag so the policy lives in
 // one transport-level place; tools authoring stays decoupled from it.
@@ -144,6 +146,7 @@ var exemptFromPairingGate = map[string]struct{}{
 	"pairing_start":     {},
 	"pairing_complete":  {},
 	"cache_sync_status": {},
+	"session_close":     {},
 }
 
 // buildCore constructs the underlying mcp-go server with the registry

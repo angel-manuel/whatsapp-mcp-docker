@@ -10,14 +10,15 @@ MCP transport, pairing, session persistence — runs in **one Go process**
 inside **one Docker image**. No sidecars, no compose bundle, no second
 language runtime.
 
-Today the server ships **34 MCP tools**: cache-backed read tools for
+Today the server ships **35 MCP tools**: cache-backed read tools for
 chats and messages, plus `send_message`, `send_file` (image, video,
 audio, document, sticker), `send_audio_message` (voice notes),
 `send_reaction`, polls (`send_poll` / `vote_poll` / `get_poll_results`),
 `download_media`, contact / group lookups, `resolve_jid` (any recipient →
 readable identity), `cache_sync` / `cache_sync_status`, the `ping` health
-check, and the native `pairing_start` / `pairing_complete` tools that let
-an agent drive the link flow over MCP itself. A further set of tools
+check, the native `pairing_start` / `pairing_complete` tools that let
+an agent drive the link flow over MCP itself, and `session_close`, which
+lets a tenant unlink and delete its own session. A further set of tools
 mutates account-visible state — the `About` text, online and per-chat
 typing presence, disappearing-message timers, and read receipts — so an
 agent can look like a real participant rather than a silent reader. The
@@ -40,48 +41,61 @@ https://github.com/user-attachments/assets/5a947d64-8d06-4a6c-a760-3a785398a84e
 You need: Docker, a phone with WhatsApp, and Claude Code.
 
 One container hosts **many WhatsApp sessions** — one per linked phone. Each
-session has its own bearer token, its own whatsmeow identity, chat cache and
-media store; a token only ever reaches its own session.
+session has its own whatsmeow identity, chat cache and media store, and is
+selected by its own bearer token; a token only ever reaches its own session.
+
+Every request carries two credentials:
+
+- `X-Gateway-Key: <GATEWAY_KEY>` — one per deployment, mandatory in HTTP
+  mode. It is what lets a request in at all.
+- `Authorization: Bearer <session token>` — one per tenant, **chosen by the
+  client**. The first `POST /mcp` with a token the server has never seen
+  creates an empty, unpaired session for it. There is no provisioning call.
+
+This is the shape an auth gateway such as Overslash expects: it holds the
+gateway key, mints a random token per tenant and never talks to an admin API.
 
 ### 1. Run the container
 
 ```bash
 mkdir -p ~/whatsapp-mcp
-( umask 077 && openssl rand -hex 32 > ~/whatsapp-mcp/.admin_token )
+( umask 077 && openssl rand -hex 32 > ~/whatsapp-mcp/.gateway_key )
 
 docker run -d \
   --name whatsapp-mcp \
   --restart unless-stopped \
   -p 8081:8081 \
   -v whatsapp-mcp-data:/data \
-  -e ADMIN_TOKEN="$(cat ~/whatsapp-mcp/.admin_token)" \
+  -e GATEWAY_KEY="$(cat ~/whatsapp-mcp/.gateway_key)" \
   docker.io/angelmanuel/whatsapp-mcp:latest
 ```
 
 `8081` carries everything: the MCP transport at `/mcp`, the media byte
-routes at `/media`, and the `/sessions` admin API. There is no second port.
+routes at `/media`, the `/sessions` operator API and `/healthz`. There is no
+second port. Without `GATEWAY_KEY` (at least 32 characters) the server
+refuses to start.
 
-### 2. Create a session
+### 2. Mint a session token
 
 ```bash
-curl -s -X POST http://localhost:8081/sessions \
-  -H "Authorization: Bearer $(cat ~/whatsapp-mcp/.admin_token)" \
-  -d '{"id":"me"}'
-# {"id":"me","token":"<43-char session token>","adopted":false}
+( umask 077 && openssl rand -base64 32 | tr '+/' '-_' | tr -d '=' > ~/whatsapp-mcp/.me_token )
 ```
 
-The session token is shown **once** — the server stores only its SHA-256.
-Save it, e.g. `( umask 077 && echo '<token>' > ~/whatsapp-mcp/.me_token )`.
+Any string of 32–512 characters from `A-Z a-z 0-9 - . _ ~` that looks
+random works (e.g. 32 random bytes, base64url). Keep it secret: it *is* the
+session. The server stores only its SHA-256.
 
 ### 3. Configure the MCP in Claude Code
 
 ```bash
 claude mcp add --transport http whatsapp http://localhost:8081/mcp \
+  --header "X-Gateway-Key: $(cat ~/whatsapp-mcp/.gateway_key)" \
   --header "Authorization: Bearer $(cat ~/whatsapp-mcp/.me_token)" \
   --scope user
 ```
 
-Restart Claude Code, run `/mcp`, and `whatsapp` should be listed.
+Restart Claude Code, run `/mcp`, and `whatsapp` should be listed. Its first
+request created your session.
 
 Then **ask Claude to pair the device.** It calls `pairing_start`
 through MCP, gets back the QR code, and renders it for you. Scan it in
@@ -91,34 +105,86 @@ container restarts (everything lives under `/data/sessions/<id>/`).
 
 For a project-scoped config (committed alongside a repo), use
 `--scope project` instead — `claude mcp add` writes to `./.mcp.json`.
-Don't commit the token; the env-var form `Bearer ${WHATSAPP_MCP_AUTH_TOKEN}`
-in `.mcp.json` works once you export the variable in the shell that
-launches Claude Code.
+Don't commit the secrets; the env-var forms
+`Bearer ${WHATSAPP_MCP_AUTH_TOKEN}` and `${WHATSAPP_MCP_GATEWAY_KEY}` in
+`.mcp.json` work once you export the variables in the shell that launches
+Claude Code.
 
 > 💡 **Claude Desktop?** Claude Desktop only speaks **stdio** MCP, not
 > HTTP. Run the container with `-e TRANSPORT=stdio` and wrap it with a
 > stdio-bridging launcher (or just use Claude Code, which speaks HTTP
 > natively). Stdio serves exactly one session, `STDIO_SESSION`
-> (default `default`), with no admin API and no token.
+> (default `default`), with no gateway key, no token and no
+> `session_close`.
 
 ---
 
-## Sessions API
+## Sessions
 
-Each session is one linked phone. The admin API manages them; it sits behind
-`ADMIN_TOKEN` when that is set, and is **anonymous when it is not** — in that
-case restrict `/sessions` at your ingress. Treat `ADMIN_TOKEN` as defence in
-depth behind the ingress, not as the only gate.
+Each session is one linked phone, selected by its bearer token.
+
+**Authentication, in order.** Every route except `/healthz` first checks
+`X-Gateway-Key` (constant-time); only then is the bearer token looked at.
+
+| Request | Gateway key | Bearer token | Result |
+|---|---|---|---|
+| any route but `/healthz` | missing / wrong | (not looked at) | `401 gateway_key` |
+| `/mcp`, `/media`, `/media/<sha256>` | ok | missing | `401 unauthorized` |
+| `/mcp`, `/media`, `/media/<sha256>` | ok | too short / long, non-URL-safe, or obviously not random | `401 invalid_token` |
+| `POST /mcp` | ok | well-formed, unknown | **creates** an unpaired session, then serves the request; `503 session_limit` if `MAX_SESSIONS` is reached |
+| other `/mcp` methods, `/media`, `/media/<sha256>` | ok | well-formed, unknown | `401 unauthorized` (never creates a session) |
+| `/mcp`, `/media`, `/media/<sha256>` | ok | known | served by that session; `503 session_unavailable` if it failed to open at startup |
+| `GET /sessions`, `DELETE /sessions/{id}` | ok | (ignored) | operator API, below |
+| `/healthz` | (not needed) | (ignored) | `200`, counts only |
+
+Media routes never create sessions: a brand-new session has no media to
+serve and cannot send any until it is paired, so creating one there would
+only burn `MAX_SESSIONS`. Concurrent first requests with the same new token
+create exactly one session.
+
+**Session ids** are internal: `t` followed by 32 hex characters of a
+domain-separated SHA-256 of the token
+(`sha256("whatsapp-mcp/session-id\0" + token)`). The same token always maps
+to the same id — and so to the same `/data/sessions/<id>/` directory and
+Postgres schema — and an id reveals nothing of the stored token hash.
+Sessions created by 0.8's `POST /sessions` keep their hand-picked ids and
+keep working with their tokens.
+
+**Operator API** (behind the gateway key):
 
 | Request | Response |
 |---|---|
-| `POST /sessions` `{"id":"<id>"}` | `201` `{"id","token","adopted"}`. The token is shown once. `adopted` is true when `/data/sessions/<id>/` already existed and was picked up (see [Upgrading from 0.7](#upgrading-from-07)). |
-| `GET /sessions` | `200` `{"sessions":[{"id","status","created_at"}]}` |
-| `DELETE /sessions/{id}` | `200` `{"id","remote_logout"}`. Unlinks the device from the phone (best-effort — needs the session online; `remote_logout:false` means the phone may still list it under Linked devices), then wipes the session's directory. The token stops working immediately. |
+| `GET /sessions` | `200` `{"sessions":[{"id","status","created_at","last_active_at"}]}` |
+| `DELETE /sessions/{id}` | `200` `{"id","remote_logout"}`. Unlinks the device from the phone (best-effort — needs the session online; `remote_logout:false` means the phone may still list it under Linked devices), then wipes the session's data. The token stops resolving immediately; its next `POST /mcp` creates a fresh session. `404 not_found` for an unknown id. |
+| `POST /sessions` | `410 gone`: sessions are implicit since 0.9. |
 
-Ids match `^[a-z0-9][a-z0-9_-]{0,62}$`. Errors are JSON `{"error","code"}`:
-`400 invalid_id` / `bad_request`, `404 not_found`, `409 exists`,
-`409 session_limit` (`MAX_SESSIONS` reached).
+Errors are JSON `{"error","code"}`.
+
+**Closing a session from the inside.** A tenant closes its own session with
+the `session_close` MCP tool (`{"confirm": true}`): the same unlink-and-wipe
+as `DELETE /sessions/{id}`, returning `{"closed":true,"remote_logout":…}`.
+Afterwards the token is unknown again, so the next request with it creates a
+brand-new, unpaired session. The tool is marked destructive
+(`destructiveHint`) and works on unpaired sessions too.
+
+**Idle cleanup.** With `SESSION_IDLE_TTL` set (e.g. `720h`), a background
+sweeper deletes — exactly like `DELETE /sessions/{id}` — every session idle
+for longer than that:
+
+- a session with a linked device (`connected`, `disconnected`,
+  `logged_out`) is idle since its last authenticated request;
+- a session with no linked device (`unpaired`) is idle since it was
+  **created**: polling an empty session does not keep it alive. The one
+  exception is a session used in the last 10 minutes, so a pairing in
+  progress is never wiped mid-scan;
+- a session in `error` (failed to open at startup) is never swept; it may
+  hold a pairing a restart would bring back.
+
+Last activity is kept in memory and persisted at most once a minute per
+session. The sweep runs at startup and then every `TTL/4` (between 1 minute
+and 1 hour). Only the process holding the data-dir lock (and, on Postgres,
+the database advisory lock) runs a sweeper, so two containers never sweep
+the same sessions.
 
 Session `status` is one of:
 
@@ -129,9 +195,6 @@ Session `status` is one of:
 | `disconnected` | Linked, but the socket is down (reconnecting, or replaced by another client). |
 | `logged_out` | The phone or WhatsApp unlinked the device. The token still works; `pairing_start` links a phone again under it. |
 | `error` | Registered, but failed to open at startup (see the log). Its token gets `503` until a restart. |
-
-On `/mcp` and `/media`, `Authorization: Bearer <session token>` both
-authenticates the request and selects the session. An unknown token is `401`.
 
 ---
 
@@ -155,14 +218,17 @@ Most operators only touch these:
 
 | Var | Default | Notes |
 |---|---|---|
-| `TRANSPORT` | `http` | `http` (many sessions, admin API) or `stdio` (one session). |
+| `TRANSPORT` | `http` | `http` (many sessions behind `GATEWAY_KEY`) or `stdio` (one session, no keys). |
 | `PORT` | `8081` | Serves `/mcp`, `/media` (upload), `/media/<sha256>` (download), `/sessions` and `/healthz`. |
 | `DATA_DIR` | `/data` | The only writable volume. Holds `sessions.db` (session ids → token hashes) and `sessions/<id>/`, one directory per session with its `session.db` (whatsmeow identity), `cache.db` (chat/message cache) and `media/` (attachment blobs). |
-| `ADMIN_TOKEN` | *(unset)* | Bearer token for the `/sessions` admin API. **Unset leaves that API anonymous** (a warning is logged): restrict it at the ingress. Session tokens always gate `/mcp` and `/media`. |
-| `MAX_SESSIONS` | `20` | Cap on hosted sessions. Each holds a live WhatsApp socket and its own database handles. |
+| `GATEWAY_KEY` | — | **Required with `TRANSPORT=http`**; at least 32 characters (`openssl rand -hex 32`). Every request except `/healthz` must send it as `X-Gateway-Key`, or gets `401 gateway_key`. Ignored in stdio mode. |
+| `GATEWAY_KEY_FILE` | *(unset)* | Path of a file holding the gateway key (one trailing newline is stripped), instead of `GATEWAY_KEY`. Setting both is a startup error. |
+| `SESSION_IDLE_TTL` | *(unset)* | Go duration (e.g. `720h`), at least `1h`. Sessions idle this long are logged out and deleted; see [Sessions](#sessions) for what "idle" means. Unset/`0` never deletes them. |
+| `MAX_SESSIONS` | `20` | Cap on hosted sessions. Each holds a live WhatsApp socket and its own database handles. A new token beyond it gets `503 session_limit`. |
 | `DATABASE_URL` | *(unset)* | `postgres://…` moves the session registry, every session's WhatsApp identity and its cache into Postgres, one schema per session. Unset keeps everything in SQLite files under `DATA_DIR`. Media stays under `DATA_DIR` either way. See [Postgres](#postgres). |
 | `STDIO_SESSION` | `default` | The one session served when `TRANSPORT=stdio`. Created on first start. |
-| `AUTH_TOKEN` | — | **Removed.** Setting it is a fatal startup error; see [Upgrading from 0.7](#upgrading-from-07). |
+| `ADMIN_TOKEN` | — | **Removed in 0.9.** Setting it is a fatal startup error; `GATEWAY_KEY` now guards every route. See [Upgrading from 0.8](#upgrading-from-08). |
+| `AUTH_TOKEN` | — | **Removed in 0.8.** Setting it is a fatal startup error; see [Upgrading from 0.7](#upgrading-from-07). |
 | `MTLS_CA_FILE` / `MTLS_CERT_FILE` / `MTLS_KEY_FILE` | *(unset)* | **Not implemented.** Setting any of them is a fatal startup error — there is no TLS listener, so they only ever served plaintext. Terminate TLS in a reverse proxy. |
 | `WHATSAPP_DEVICE_NAME` | `whatsapp-mcp` | Label shown on the user's phone. |
 | `LOG_LEVEL` | `info` | `debug`\|`info`\|`warn`\|`error`. |
@@ -175,12 +241,13 @@ Most operators only touch these:
 
 Full env-var contract: [REQUIREMENTS.md](REQUIREMENTS.md#configuration-environment-variables).
 
-In production, deliver `ADMIN_TOKEN` as a tmpfs-mounted file referenced by
-path, not via `-e` — `-e` exposes the secret to anyone who can read
-`/proc/<pid>/environ`.
+In production, deliver the gateway key as a tmpfs-mounted file named by
+`GATEWAY_KEY_FILE`, not via `-e GATEWAY_KEY` — `-e` exposes the secret to
+anyone who can read `/proc/<pid>/environ`.
 
-The server speaks plaintext HTTP and authenticates with a bearer token only.
-Transport encryption and client-certificate auth are the reverse proxy's job.
+The server speaks plaintext HTTP and authenticates with the gateway key and
+bearer tokens only. Transport encryption and client-certificate auth are
+the reverse proxy's job.
 
 ## Postgres
 
@@ -191,7 +258,7 @@ By default everything lives in SQLite files on the `/data` volume. Set
 docker run -d --name whatsapp-mcp \
   -p 127.0.0.1:8081:8081 \
   -v whatsapp-mcp-data:/data \
-  -e ADMIN_TOKEN="$(cat ~/whatsapp-mcp/.admin_token)" \
+  -e GATEWAY_KEY="$(cat ~/whatsapp-mcp/.gateway_key)" \
   -e DATABASE_URL='postgres://wamcp:secret@db:5432/wamcp?sslmode=require' \
   angelmanuel/whatsapp-mcp:latest
 ```
@@ -200,11 +267,12 @@ Layout in that database:
 
 | Schema | Holds |
 |---|---|
-| `whatsapp_mcp` | The session registry (`sessions`: id → token hash). |
+| `whatsapp_mcp` | The session registry (`sessions`: id → token hash, created and last-active times). |
 | `wa_<id>` | One per session: whatsmeow's `whatsmeow_*` tables (the linked device's keys) and the cache (`chats`, `messages`, …). Ids too long for a Postgres identifier are shortened and suffixed with a hash. |
 
 - **`/data` is still needed** for media (`/data/sessions/<id>/media`).
-- **`DELETE /sessions/{id}`** drops the session's schema and its media directory.
+- **`DELETE /sessions/{id}`**, `session_close` and the idle sweeper drop the
+  session's schema and its media directory.
 - **One process per database.** Besides the `/data` flock, the server takes a
   Postgres advisory lock at startup, and another per session, so two containers
   pointed at the same database cannot both drive a session (that would corrupt
@@ -228,7 +296,7 @@ Layout in that database:
 
 MCP cannot carry bytes usefully, so attachments never travel through a tool
 call in either direction. Bytes move over plain HTTP on the **same port,
-with the same bearer token** as `/mcp`; tool calls only ever carry the
+with the same gateway key and bearer token** as `/mcp`; tool calls only ever carry the
 `/media/<sha256>` pointer to them.
 
 ### Downloading
@@ -255,13 +323,15 @@ Receiving an attachment is a two-step flow:
    session's token gets `404` for the same digest.
 
    ```bash
-   curl -H "Authorization: Bearer $SESSION_TOKEN" \
+   curl -H "X-Gateway-Key: $GATEWAY_KEY" \
+     -H "Authorization: Bearer $SESSION_TOKEN" \
      http://localhost:8081/media/<sha256> -o video.mp4
    ```
 
    The route sends `Content-Type`, `Content-Length`, `Content-Disposition`,
    `ETag`, `Last-Modified` and `Cache-Control`, supports `Range` requests
-   (`206`), answers `401` without a valid bearer and `404` for an unknown or
+   (`206`), answers `401` without the gateway key or a known bearer (media
+   routes never create a session) and `404` for an unknown or
    evicted digest. Repeat `download_media` calls for the same message are
    cache hits and re-download nothing.
 
@@ -279,7 +349,8 @@ Sending mirrors it, one step earlier:
    `download_media` returns:
 
    ```bash
-   curl -H "Authorization: Bearer $SESSION_TOKEN" \
+   curl -H "X-Gateway-Key: $GATEWAY_KEY" \
+     -H "Authorization: Bearer $SESSION_TOKEN" \
      -H "Content-Type: image/jpeg" \
      --data-binary @holiday.jpg \
      "http://localhost:8081/media?filename=holiday.jpg"
@@ -319,7 +390,7 @@ mp3/m4a/aac/amr directly.
 
 ## Tools
 
-Tools shipping today (34):
+Tools shipping today (35):
 
 - **Cache-backed reads** — `list_chats`, `list_conversations`, `get_chat`,
   `list_messages`, `get_message_context`, `get_last_interaction`,
@@ -342,6 +413,9 @@ Tools shipping today (34):
   `set_default_disappearing_timer`, `mark_read`
 - **Native** — `ping`, `cache_sync`, `cache_sync_status`, `pairing_start`,
   `pairing_complete`
+- **Session** — `session_close` (**destructive**: unlinks the device and
+  deletes the session's data; the token then creates a fresh session on its
+  next use). HTTP mode only.
 
 Every tool that returns messages also reports the emoji reactions on
 them (`reactions`, omitted when there are none), populated from reaction
@@ -368,8 +442,8 @@ Pairing is driven exclusively through MCP. The former admin HTTP surface
 (`/admin/pair/start`, `/admin/unpair`, `/admin/events`, `/admin/status`)
 was removed; `make pair-qr` drives the MCP tools directly.
 
-`ping`, `pairing_start`, `pairing_complete` and `cache_sync_status` are
-exempt from the readiness gate; every other tool returns a structured
+`ping`, `pairing_start`, `pairing_complete`, `cache_sync_status` and
+`session_close` are exempt from the readiness gate; every other tool returns a structured
 error until the client is ready:
 
 | Code | Meaning | What to do |
@@ -401,8 +475,8 @@ Full pairing contract — events, error codes — is in
   each session on `/data/sessions/<id>/.lock`) at startup and exits non-zero
   if another process owns it. With `DATABASE_URL` set, Postgres advisory
   locks play the same role per database and per session.
-- **`/data` is the only persistent volume.** `DELETE /sessions/{id}` resets
-  one session; `docker volume rm whatsapp-mcp-data` resets them all.
+- **`/data` is the only persistent volume.** `DELETE /sessions/{id}` (or the
+  tenant's own `session_close`) resets one session; `docker volume rm whatsapp-mcp-data` resets them all.
   Preserve the volume across container restarts to avoid re-pairing.
 - **Every paired session stays connected** so incoming messages keep
   reaching its cache. Size `MAX_SESSIONS` to your memory budget.
@@ -428,34 +502,56 @@ Full pairing contract — events, error codes — is in
   by the container user.
 - **No telemetry.** The binary does not phone home.
 
+## Upgrading from 0.8
+
+0.9 makes sessions implicit and puts the whole HTTP surface behind one
+gateway key.
+
+- **Set `GATEWAY_KEY`** (≥ 32 characters) and **unset `ADMIN_TOKEN`**: the
+  image refuses to start without the former or with the latter.
+- **Every client sends `X-Gateway-Key`** alongside its
+  `Authorization: Bearer` header, on `/mcp`, `/media` and `/sessions`.
+- **Existing sessions keep working**, ids and tokens unchanged; their idle
+  clock starts at their `created_at`.
+- **`POST /sessions` is gone** (`410`). To add a session, mint a token
+  (see [Quick start](#2-mint-a-session-token)) and make a `POST /mcp` with it.
+- **`GET /sessions`** now also reports `last_active_at`; it and
+  `DELETE /sessions/{id}` take the gateway key instead of `ADMIN_TOKEN`.
+- **Session tokens** must be 32–512 characters of `A-Z a-z 0-9 - . _ ~`
+  (0.8's 43-character tokens qualify).
+- **`MAX_SESSIONS`** overflow is now `503 session_limit` on `POST /mcp`
+  (was `409` on `POST /sessions`).
+
 ## Upgrading from 0.7
 
-The multi-session release (0.8) replaces the single `AUTH_TOKEN` with per-session tokens and moves the
-old flat `/data` layout into `/data/sessions/<id>/`. The new image refuses to
-start while `AUTH_TOKEN` is set, and logs these steps when it finds an old
-`/data/session.db`. Files are never moved automatically. Your phone stays
-linked: no re-pairing.
+The multi-session release (0.8) replaced the single `AUTH_TOKEN` with
+per-session tokens and moved the old flat `/data` layout into
+`/data/sessions/<id>/`. The image refuses to start while `AUTH_TOKEN` is
+set, and logs these steps when it finds an old `/data/session.db`. Files
+are never moved automatically. Your phone stays linked: no re-pairing.
+
+With 0.9 a session's id derives from its token, so pick the token first:
 
 ```bash
-# 1. Stop the old container (keep the volume).
+# 1. Mint the token the session will use, and derive its id.
+( umask 077 && openssl rand -base64 32 | tr '+/' '-_' | tr -d '=' > ~/whatsapp-mcp/.me_token )
+ID="t$(printf 'whatsapp-mcp/session-id\0%s' "$(cat ~/whatsapp-mcp/.me_token)" | sha256sum | cut -c1-32)"
+
+# 2. Stop the old container (keep the volume).
 docker stop whatsapp-mcp && docker rm whatsapp-mcp
 
-# 2. Move the old files into a session directory named "default".
-docker run --rm -v whatsapp-mcp-data:/data busybox sh -c '
-  mkdir -p /data/sessions/default &&
-  mv /data/session.db* /data/cache.db* /data/media /data/sessions/default/ &&
-  chown -R 1000:1000 /data/sessions && chmod 700 /data/sessions/default'
+# 3. Move the old files into that session's directory.
+docker run --rm -e ID="$ID" -v whatsapp-mcp-data:/data busybox sh -c '
+  mkdir -p /data/sessions/$ID &&
+  mv /data/session.db* /data/cache.db* /data/media /data/sessions/$ID/ &&
+  chown -R 1000:1000 /data/sessions && chmod 700 /data/sessions/$ID'
 
-# 3. Start the new image with ADMIN_TOKEN instead of AUTH_TOKEN (see Quick start).
-
-# 4. Adopt the directory. "adopted": true confirms the old pairing was found.
-curl -s -X POST http://localhost:8081/sessions \
-  -H "Authorization: Bearer $(cat ~/whatsapp-mcp/.admin_token)" \
-  -d '{"id":"default"}'
+# 4. Start the new image with GATEWAY_KEY instead of AUTH_TOKEN (see Quick start).
 ```
 
-Finally, point the MCP client's `Authorization` header at the new session
-token. `GET /sessions` should show `default` as `connected`.
+The first `POST /mcp` with that token adopts the directory (its
+`sessions.create` log line says `adopted=true`), and `GET /sessions` then
+shows it as `connected`.
 
 ## Building locally
 
@@ -465,7 +561,7 @@ make test          # unit tests with -race
 make image         # docker.io/angelmanuel/whatsapp-mcp:dev (distroless)
 make image-slim    # …:dev-slim  (debian:bookworm-slim + ffmpeg)
 make run-local     # build + run with a local ./data volume
-make run-master    # pull :master, run detached, mint a token at ./.auth_token
+make run-master    # pull :master, run detached; gateway key at ./.gateway_key, token at ./.auth_token
 make pair-qr       # render QR for the running container in the terminal
 ```
 

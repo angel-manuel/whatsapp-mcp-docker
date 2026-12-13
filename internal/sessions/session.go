@@ -72,6 +72,12 @@ type Options struct {
 	// in its directory. Media stays in the directory either way.
 	DatabaseURL string
 
+	// CloseSession, when set, backs the session_close tool: it must log
+	// the session with this id out and delete it (Manager.Delete). Unset —
+	// as in stdio mode, where there is no Manager — the tool is not
+	// offered.
+	CloseSession func(ctx context.Context, id string) (Deleted, error)
+
 	Logger *slog.Logger
 }
 
@@ -188,6 +194,11 @@ func Open(id, dir string, opts Options) (_ *Session, err error) {
 		Audio: audio.NewTranscoder(opts.FFmpegPath),
 	}); err != nil {
 		return nil, fmt.Errorf("register tools: %w", err)
+	}
+	if opts.CloseSession != nil {
+		if err = s.mcp.Registry().Register(sessionCloseTool(id, opts.CloseSession, log)); err != nil {
+			return nil, fmt.Errorf("register session_close: %w", err)
+		}
 	}
 	if opts.Transport == mcp.TransportHTTP {
 		s.handler = s.mcp.HTTPHandler()

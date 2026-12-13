@@ -225,7 +225,7 @@ func TestRun_WarnsAboutLegacyLayout(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("Run returned %v after cancel, want nil", err)
 	}
-	if out := buf.String(); !strings.Contains(out, "server.legacy_layout") || !strings.Contains(out, "POST /sessions") {
+	if out := buf.String(); !strings.Contains(out, "server.legacy_layout") || !strings.Contains(out, "Upgrading from 0.7") {
 		t.Fatalf("no migration warning in log:\n%s", out)
 	}
 }

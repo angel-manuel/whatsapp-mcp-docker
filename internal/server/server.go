@@ -1,7 +1,7 @@
 // Package server wires the loaded configuration and logger into a runnable
-// application. Over HTTP it hosts many WhatsApp sessions, each selected by
-// its own bearer token, plus the /sessions admin API; over stdio it serves
-// exactly one session.
+// application. Over HTTP it hosts many WhatsApp sessions behind one
+// gateway key, each selected (and on first use created) by its own bearer
+// token; over stdio it serves exactly one session.
 package server
 
 import (
@@ -157,12 +157,22 @@ func (s *Server) warnLegacyLayout() {
 	if _, err := os.Stat(filepath.Join(s.cfg.DataDir, "session.db")); err != nil {
 		return
 	}
-	target := filepath.Join(s.cfg.SessionsDir(), s.cfg.StdioSession)
+	legacy := filepath.Join(s.cfg.DataDir, "session.db")
+	if s.cfg.Transport == config.TransportStdio {
+		target := filepath.Join(s.cfg.SessionsDir(), s.cfg.StdioSession)
+		applog.WithEvent(s.log, "server.legacy_layout").Warn(
+			"found a pre-multi-session layout: "+legacy+" is not served. Stop the container, move session.db*, "+
+				"cache.db* and media/ into "+target+"/ (owned by uid 1000) and start it again. "+
+				"See \"Upgrading from 0.7\" in README.md",
+			slog.String("target", target))
+		return
+	}
+	target := filepath.Join(s.cfg.SessionsDir(), "<session id>")
 	applog.WithEvent(s.log, "server.legacy_layout").Warn(
-		"found a pre-multi-session layout: "+filepath.Join(s.cfg.DataDir, "session.db")+
-			" is not served. Stop the container, move session.db*, cache.db* and media/ into "+
-			target+"/ (owned by uid 1000), start it again, then POST /sessions {\"id\":\""+
-			s.cfg.StdioSession+"\"} to adopt it under a new token. See \"Upgrading from 0.7\" in README.md",
+		"found a pre-multi-session layout: "+legacy+" is not served. Pick the bearer token the session will use "+
+			"and derive its session id, stop the container, move session.db*, cache.db* and media/ into "+
+			target+"/ (owned by uid 1000) and start it again: the first request with that token adopts the files. "+
+			"See \"Upgrading from 0.7\" in README.md",
 		slog.String("target", target))
 }
 
@@ -220,7 +230,13 @@ func (s *Server) runHTTP(ctx context.Context) error {
 	defer func() { _ = reg.Close() }()
 
 	opts := s.sessionOptions()
-	mgr := sessions.NewManager(reg, s.cfg.SessionsDir(), s.cfg.MaxSessions,
+	var mgr *sessions.Manager
+	// session_close deletes the calling session through the Manager, the
+	// same path DELETE /sessions/{id} and the idle sweeper take.
+	opts.CloseSession = func(ctx context.Context, id string) (sessions.Deleted, error) {
+		return mgr.Delete(ctx, id)
+	}
+	mgr = sessions.NewManager(reg, s.cfg.SessionsDir(), s.cfg.MaxSessions,
 		func(id, dir string) (sessions.Instance, error) { return sessions.Open(id, dir, opts) },
 		s.log).WithStorage(storage)
 	if err := mgr.Start(ctx); err != nil {
@@ -233,12 +249,20 @@ func (s *Server) runHTTP(ctx context.Context) error {
 		}
 	}()
 
-	if s.cfg.AdminToken == "" {
-		applog.WithEvent(s.log, "server.start").Warn(
-			"ADMIN_TOKEN is unset: the /sessions admin API is anonymous. " +
-				"Anyone who can reach it can create sessions and delete them. " +
-				"Restrict it at the ingress, or set ADMIN_TOKEN")
-	}
+	// The idle sweeper runs only here, in the process that holds the
+	// data-dir flock and (on Postgres) the database advisory lock, so two
+	// containers can never sweep the same sessions. It is stopped before
+	// the Manager closes.
+	sweepCtx, stopSweep := context.WithCancel(ctx)
+	sweepDone := make(chan struct{})
+	go func() {
+		defer close(sweepDone)
+		mgr.RunSweeper(sweepCtx, s.cfg.SessionIdleTTL)
+	}()
+	defer func() {
+		stopSweep()
+		<-sweepDone
+	}()
 
 	addr := net.JoinHostPort(s.cfg.BindAddr, strconv.Itoa(s.cfg.Port))
 	ln, err := net.Listen("tcp", addr)
@@ -246,13 +270,14 @@ func (s *Server) runHTTP(ctx context.Context) error {
 		return fmt.Errorf("listen %s: %w", addr, err)
 	}
 	httpSrv := &http.Server{
-		Handler:           NewHandler(mgr, s.cfg.AdminToken, s.log),
+		Handler:           NewHandler(mgr, s.cfg.GatewayKey, s.log),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	applog.WithEvent(s.log, "mcp.start").Info("http server starting",
 		slog.String("addr", ln.Addr().String()),
 		slog.Int("sessions", mgr.Count()),
 		slog.Int("max_sessions", s.cfg.MaxSessions),
+		slog.Duration("session_idle_ttl", s.cfg.SessionIdleTTL),
 	)
 
 	errCh := make(chan error, 1)

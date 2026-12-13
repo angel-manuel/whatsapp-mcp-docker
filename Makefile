@@ -14,11 +14,11 @@ VOLUME_NAME ?= whatsapp-mcp-data
 # Smoke-test the published :master image as a Claude Code MCP server.
 TEST_IMAGE_TAG ?= master
 TEST_CONTAINER ?= whatsapp-mcp-test
-# TOKEN_FILE holds the dev *session* token (what .mcp.json sends);
-# ADMIN_TOKEN_FILE holds the token for the /sessions admin API.
+# TOKEN_FILE holds the dev *session* token and GATEWAY_KEY_FILE the
+# deployment's gateway key — the two headers .mcp.json sends. The session
+# itself is created implicitly by the first POST /mcp with that token.
 TOKEN_FILE       := $(CURDIR)/.auth_token
-ADMIN_TOKEN_FILE := $(CURDIR)/.admin_token
-SESSION_ID       ?= dev
+GATEWAY_KEY_FILE := $(CURDIR)/.gateway_key
 BASE_URL         ?= http://localhost:8081
 # Everything the container exposes lives on this one port.
 MCP_URL        ?= $(BASE_URL)/mcp
@@ -64,19 +64,24 @@ run-local: image
 	  -p 8081:8081 \
 	  -v $(VOLUME_NAME):/data \
 	  -e TRANSPORT=$${TRANSPORT:-http} \
-	  -e ADMIN_TOKEN=$${ADMIN_TOKEN:-devtoken} \
+	  -e GATEWAY_KEY=$${GATEWAY_KEY:-dev-gateway-key-not-for-production} \
 	  $(IMAGE):$(IMAGE_TAG)
 
 # Pull and run the published :master image detached, with a stable
-# ADMIN_TOKEN persisted at $(ADMIN_TOKEN_FILE), and create the
-# $(SESSION_ID) session once, saving its token at $(TOKEN_FILE). Then:
-#   1) export WHATSAPP_MCP_AUTH_TOKEN=$$(cat $(TOKEN_FILE))
-#   2) restart Claude Code so .mcp.json picks it up
+# GATEWAY_KEY persisted at $(GATEWAY_KEY_FILE) and a session token minted
+# once at $(TOKEN_FILE) (its session is created on first use). Then:
+#   1) export WHATSAPP_MCP_GATEWAY_KEY=$$(cat $(GATEWAY_KEY_FILE))
+#      export WHATSAPP_MCP_AUTH_TOKEN=$$(cat $(TOKEN_FILE))
+#   2) restart Claude Code so .mcp.json picks them up
 #   3) make pair-qr   (in another terminal)
 run-master:
-	@if [ ! -s $(ADMIN_TOKEN_FILE) ]; then \
-	  umask 077 && openssl rand -hex 32 > $(ADMIN_TOKEN_FILE) && \
-	  echo "generated $(ADMIN_TOKEN_FILE)"; \
+	@if [ ! -s $(GATEWAY_KEY_FILE) ]; then \
+	  umask 077 && openssl rand -hex 32 > $(GATEWAY_KEY_FILE) && \
+	  echo "generated $(GATEWAY_KEY_FILE)"; \
+	fi
+	@if [ ! -s $(TOKEN_FILE) ]; then \
+	  umask 077 && openssl rand -base64 32 | tr '+/' '-_' | tr -d '=' > $(TOKEN_FILE) && \
+	  echo "generated $(TOKEN_FILE)"; \
 	fi
 	docker pull $(IMAGE):$(TEST_IMAGE_TAG)
 	-docker rm -f $(TEST_CONTAINER) >/dev/null 2>&1
@@ -87,26 +92,17 @@ run-master:
 	  --restart unless-stopped \
 	  -p 8081:8081 \
 	  -v $(VOLUME_NAME):/data \
-	  -e ADMIN_TOKEN=$$(cat $(ADMIN_TOKEN_FILE)) \
+	  -e GATEWAY_KEY_FILE=/run/secrets/gateway_key \
+	  -v $(GATEWAY_KEY_FILE):/run/secrets/gateway_key:ro \
 	  $(IMAGE):$(TEST_IMAGE_TAG)
 	@for i in $$(seq 1 30); do curl -sf $(BASE_URL)/healthz >/dev/null && break; sleep 1; done
-	@if [ ! -s $(TOKEN_FILE) ]; then \
-	  command -v jq >/dev/null || { echo "jq not found (apt install jq)"; exit 1; }; \
-	  resp=$$(curl -s -X POST $(BASE_URL)/sessions \
-	    -H "Authorization: Bearer $$(cat $(ADMIN_TOKEN_FILE))" \
-	    -d '{"id":"$(SESSION_ID)"}'); \
-	  token=$$(printf '%s' "$$resp" | jq -r '.token // empty'); \
-	  [ -n "$$token" ] || { echo "POST /sessions failed: $$resp"; \
-	    echo "if the session exists but $(TOKEN_FILE) is lost, DELETE $(BASE_URL)/sessions/$(SESSION_ID) with the admin token"; exit 1; }; \
-	  (umask 077 && printf '%s\n' "$$token" > $(TOKEN_FILE)); \
-	  echo "created session $(SESSION_ID); token saved at $(TOKEN_FILE)"; \
-	fi
 	@echo
 	@echo "container: $(TEST_CONTAINER)  image: $(IMAGE):$(TEST_IMAGE_TAG)"
 	@echo "MCP HTTP endpoint: $(MCP_URL)"
-	@echo "admin API:         $(BASE_URL)/sessions"
+	@echo "operator API:      $(BASE_URL)/sessions  (X-Gateway-Key)"
 	@echo
 	@echo "next:"
+	@echo "  export WHATSAPP_MCP_GATEWAY_KEY=\$$(cat $(GATEWAY_KEY_FILE))"
 	@echo "  export WHATSAPP_MCP_AUTH_TOKEN=\$$(cat $(TOKEN_FILE))"
 	@echo "  make pair-qr     # scan QR with WhatsApp -> Linked devices"
 
@@ -118,15 +114,18 @@ volume-rm:
 
 # Drive the pairing_start / pairing_complete MCP tools and render each
 # rotating pair payload as a QR in the terminal, for the session whose token
-# is in $(TOKEN_FILE). Pairing itself always goes through /mcp.
+# is in $(TOKEN_FILE) (created by the first call if it does not exist yet).
+# Pairing itself always goes through /mcp.
 # Requires qrencode (apt: qrencode, brew: qrencode) and jq.
 pair-qr:
 	@command -v qrencode >/dev/null || { echo "qrencode not found (apt install qrencode)"; exit 1; }
 	@command -v jq >/dev/null || { echo "jq not found (apt install jq)"; exit 1; }
 	@test -s $(TOKEN_FILE) || { echo "$(TOKEN_FILE) missing; run 'make run-master' first"; exit 1; }
-	@token=$$(cat $(TOKEN_FILE)); \
+	@test -s $(GATEWAY_KEY_FILE) || { echo "$(GATEWAY_KEY_FILE) missing; run 'make run-master' first"; exit 1; }
+	@token=$$(cat $(TOKEN_FILE)); gwkey=$$(cat $(GATEWAY_KEY_FILE)); \
 	call() { \
 	  curl -s -X POST $(MCP_URL) \
+	    -H "X-Gateway-Key: $$gwkey" \
 	    -H "Authorization: Bearer $$token" \
 	    -H "Content-Type: application/json" \
 	    -H "Accept: application/json, text/event-stream" \

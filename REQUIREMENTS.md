@@ -14,13 +14,15 @@ Design-wise the container is also intended to be safely embeddable behind an ext
 
 One process hosts up to `MAX_SESSIONS` WhatsApp sessions. A session is one linked phone with its own bearer token and its own directory, `$DATA_DIR/sessions/<id>/`, holding `session.db`, `cache.db` and `media/`. Nothing a session stores is reachable through another session's token.
 
-- `POST /sessions {"id"}` → `201 {"id","token","adopted"}`. The token is returned once; the server persists only its SHA-256 (in `$DATA_DIR/sessions.db`). An existing directory for that id is adopted, which is the migration path from the single-session layout.
-- `DELETE /sessions/{id}` → best-effort unlink from the phone, then wipe the session's directory. The token stops resolving before teardown starts.
-- `GET /sessions` → each session's id, `created_at` and status: `unpaired`, `connected`, `disconnected`, `logged_out`, or `error` (failed to open at startup).
-- `/mcp` and `/media`: `Authorization: Bearer <session token>` authenticates the request and selects the session. Unknown token → `401`.
-- The admin API requires `ADMIN_TOKEN` when it is set and is anonymous when it is not. It is defence in depth behind the ingress, which is expected to restrict `/sessions`.
+- **Gateway key.** In HTTP mode `GATEWAY_KEY` is mandatory (the server refuses to start without it). Every route except `/healthz` requires `X-Gateway-Key` to match (constant-time) before anything else is looked at; otherwise `401 {"code":"gateway_key"}`. There is no anonymous HTTP mode.
+- **Implicit sessions.** Session tokens are minted by the client (the gateway in front), never by this server. The first `POST /mcp` with a well-formed but unknown token creates an empty, `unpaired` session and serves the request. Well-formed = 32–512 characters of `A-Z a-z 0-9 - . _ ~` with at least 8 distinct characters; anything else is `401 invalid_token`. Only the token's SHA-256 is persisted (in `$DATA_DIR/sessions.db`). The session id is `t` + 32 hex characters of `sha256("whatsapp-mcp/session-id\0" + token)`. Concurrent first requests with one token create one session. Over `MAX_SESSIONS` → `503 session_limit`.
+- `/media`, `/media/{sha256}` and non-POST `/mcp` never create sessions: unknown token → `401`.
+- `DELETE /sessions/{id}` → best-effort unlink from the phone, then wipe the session's storage. The token stops resolving before teardown starts; reusing it afterwards waits for the wipe, then creates a fresh session.
+- `GET /sessions` → each session's id, `created_at`, `last_active_at` and status: `unpaired`, `connected`, `disconnected`, `logged_out`, or `error` (failed to open at startup). `POST /sessions` → `410`.
+- `session_close` (MCP tool, HTTP mode only) → the calling session's own `DELETE`, guarded by `confirm:true`.
+- `SESSION_IDLE_TTL` → a sweeper deletes sessions idle that long: since their last request when a device is linked, since creation when unpaired (unless used in the last 10 minutes); `error` sessions are never swept. Activity is persisted at most once a minute per session.
 - Every paired session stays connected so its cache keeps receiving messages.
-- Stdio mode serves exactly one session, `STDIO_SESSION`, without an admin API or token.
+- Stdio mode serves exactly one session, `STDIO_SESSION`, without a gateway key, token or `session_close`.
 
 Out of scope for now: encrypting each session's whatsmeow rows with a key derived from its token. That would protect sessions that are not connected when a disk is stolen, but not live ones, which need the key in memory to receive messages.
 
@@ -84,7 +86,7 @@ Beyond the parity surface, the Go build also exposes `get_conversation` — a na
 
 Polls also gain two native read/write tools with no upstream equivalent — `vote_poll` and `get_poll_results` — because a poll nobody can answer or count is not a feature. Both are documented in `CHANGES.md`; `get_poll_results` reads a tally the ingestor accumulates locally, since neither whatsmeow nor the WhatsApp protocol can be asked for a poll's standings.
 
-In addition to the parity surface, the Go build exposes 2 native pairing tools — `pairing_start`, `pairing_complete` — for agents that drive pairing through the MCP transport. They are the only pairing path (the admin HTTP SSE endpoints were removed in `99b0ce7`); concurrent flows are serialised at the wa layer (`adminMu` + `ErrPairInProgress`). These tools, plus `ping`, are exempt from the `not_paired` gate so that a pre-pair agent can bootstrap itself.
+In addition to the parity surface, the Go build exposes 2 native pairing tools — `pairing_start`, `pairing_complete` — for agents that drive pairing through the MCP transport. They are the only pairing path (the admin HTTP SSE endpoints were removed in `99b0ce7`); concurrent flows are serialised at the wa layer (`adminMu` + `ErrPairInProgress`). These tools, plus `ping`, are exempt from the `not_paired` gate so that a pre-pair agent can bootstrap itself. In HTTP mode it also exposes `session_close`, which logs the calling session out and deletes it (same gate exemption: an abandoned unpaired session must be closable).
 
 `download_media`, `send_file` and `send_audio_message` diverge from the upstream reference in one deliberate way: bytes never pass through the tool call, in either direction. `download_media` returns a *descriptor*; the send tools take one. See §Media transfer.
 
@@ -204,8 +206,11 @@ When `logged_out` or `stream_replaced` fires, the process MUST NOT silently try 
 | `DATA_DIR` | `/data` | Persistent state dir: `sessions.db` (id → token hash) and `sessions/<id>/` (`session.db`, `cache.db`, `media/`) per session |
 | `LOG_LEVEL` | `info` | `debug`\|`info`\|`warn`\|`error` |
 | `LOG_FORMAT` | `json` | `json` or `text` |
-| `ADMIN_TOKEN` | *(unset)* | Bearer token for the `/sessions` admin API. Unset → the admin API is anonymous (logged as a warning). |
-| `MAX_SESSIONS` | `20` | Cap on hosted sessions. `POST /sessions` beyond it → `409 session_limit`. |
+| `GATEWAY_KEY` | — | Required in `http` mode, ≥ 32 characters. Sent by clients as `X-Gateway-Key` on every route but `/healthz`. Never echoed in errors. |
+| `GATEWAY_KEY_FILE` | *(unset)* | File holding the gateway key (one trailing newline stripped). Mutually exclusive with `GATEWAY_KEY`. |
+| `SESSION_IDLE_TTL` | *(unset)* | Go duration ≥ `1h`; sessions idle this long are logged out and deleted. Unset/`0` = never. |
+| `ADMIN_TOKEN` | — | Removed in 0.9. Setting it is a fatal startup error. |
+| `MAX_SESSIONS` | `20` | Cap on hosted sessions. A new token beyond it → `503 session_limit`. |
 | `STDIO_SESSION` | `default` | The single session served in `stdio` mode. |
 | `DATABASE_URL` | *(unset)* | `postgres://` or `postgresql://` URL. When set, the registry lives in schema `whatsapp_mcp` and each session's whatsmeow store and cache in schema `wa_<id>`; media stays under `DATA_DIR`. Any other scheme is a fatal startup error, which never echoes the value. Unset → SQLite files under `DATA_DIR`. |
 | `AUTH_TOKEN` | — | Removed. Setting it is a fatal startup error pointing at the migration steps in README.md. |
@@ -218,7 +223,7 @@ When `logged_out` or `stream_replaced` fires, the process MUST NOT silently try 
 | `MEDIA_SWEEP_INTERVAL` | `1h` | Retention sweep period. A sweep also runs at startup. |
 | `MEDIA_MAX_UPLOAD_BYTES` | `104857600` (100 MiB) | Largest single `POST /media` body. A hard refusal (`413`), not an eviction trigger: it bounds what one request can push onto the volume between sweeps. |
 
-No long-lived secrets in env vars in production: operators should deliver `ADMIN_TOKEN` via a secret store mount (tmpfs file + `file://` reference) rather than `-e`.
+No long-lived secrets in env vars in production: operators should deliver the gateway key via a secret store mount (tmpfs file named by `GATEWAY_KEY_FILE`) rather than `-e GATEWAY_KEY`.
 
 ## Security posture
 
@@ -228,8 +233,8 @@ No long-lived secrets in env vars in production: operators should deliver `ADMIN
 - **Minimal base image.** Distroless static or `debian:bookworm-slim` — decision documented in `docs/image.md`. No shell in the distroless variant.
 - **Signed images.** Releases pushed to `ghcr.io/angel-manuel/whatsapp-mcp-docker` and signed with [`cosign`](https://github.com/sigstore/cosign). Consumers pin by digest.
 - **Reproducible-ish builds.** `go build -trimpath -buildvcs=false` + pinned base image digests; goal is byte-identical rebuilds from the same commit.
-- **Session tokens on HTTP.** `/mcp` and `/media` always require a session token: 32 random bytes, base64url. Only its SHA-256 is stored, so a copy of the volume does not yield usable tokens. A malformed or unknown token is `401`. `ADMIN_TOKEN` is compared in constant time.
-- **TLS terminates upstream.** The listener is plaintext HTTP; bearer tokens are the only auth this process enforces. Operators needing transport encryption or client-certificate auth must front it with a reverse proxy. Config that claims otherwise fails closed at startup rather than serving plaintext under an mTLS-shaped name.
+- **Gateway key and session tokens on HTTP.** Every route but `/healthz` requires the gateway key (compared in constant time, over SHA-256 digests so its length does not leak). `/mcp` and `/media` additionally require a session token chosen by the client: ≥ 32 URL-safe characters. Only its SHA-256 is stored, so a copy of the volume does not yield usable tokens. A malformed token is `401`; an unknown one creates a session on `POST /mcp` and is `401` elsewhere.
+- **TLS terminates upstream.** The listener is plaintext HTTP; the gateway key and bearer tokens are the only auth this process enforces. Operators needing transport encryption or client-certificate auth must front it with a reverse proxy. Config that claims otherwise fails closed at startup rather than serving plaintext under an mTLS-shaped name.
 - **Outbound egress.** The process only needs to reach WhatsApp endpoints; operators running under a strict egress policy should allow at minimum:
   - `*.whatsapp.net`
   - `web.whatsapp.com`
@@ -240,7 +245,7 @@ No long-lived secrets in env vars in production: operators should deliver `ADMIN
 ## Observability
 
 - Structured JSON logs to stdout; one event per line; includes `connection_id` (if passed via env) and a stable `event_type`.
-- `GET /healthz` — unauthenticated probe; drives the container HEALTHCHECK via `whatsapp-mcp --healthcheck`. Always `200` while the server is up — with many sessions, one phone going offline must not fail the whole container — with per-status session counts: `{"status":"ok","sessions":{"connected":2,"unpaired":1}}`. Never an id, JID, phone number or push name, since this is the only route outside every auth gate. Per-session state is `GET /sessions`.
+- `GET /healthz` — unauthenticated probe; drives the container HEALTHCHECK via `whatsapp-mcp --healthcheck`. Always `200` while the server is up — with many sessions, one phone going offline must not fail the whole container — with per-status session counts: `{"status":"ok","sessions":{"connected":2,"unpaired":1}}`. Never an id, JID, phone number or push name, since this is the only route outside the gateway key. Per-session state is `GET /sessions`.
 - `ping` (MCP tool) — readiness: liveness + `paired` and `connected` reported separately. Exempt from the readiness gate, so it answers before the device is linked and while it is offline.
 - whatsmeow's own logs MUST be routed into the application logger. Leaving them at `waLog.Noop` discards the entire connection lifecycle — reconnect attempts, connect failures, stream errors — which makes a socket that dies and never recovers impossible to diagnose after the fact.
 - `cache_sync_status` (MCP tool) — cache counts, last ingested event, current/most-recent sync run.

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +13,7 @@ import (
 var allVars = []string{
 	"TRANSPORT", "BIND_ADDR", "PORT", "DATA_DIR",
 	"LOG_LEVEL", "LOG_FORMAT", "AUTH_TOKEN", "ADMIN_TOKEN",
+	"GATEWAY_KEY", "GATEWAY_KEY_FILE", "SESSION_IDLE_TTL",
 	"MAX_SESSIONS", "STDIO_SESSION", "DATABASE_URL",
 	"MTLS_CA_FILE", "MTLS_CERT_FILE", "MTLS_KEY_FILE",
 	"WHATSAPP_DEVICE_NAME", "FFMPEG_PATH", "ENABLE_PPROF",
@@ -24,6 +27,9 @@ func clearEnv(t *testing.T) {
 		t.Setenv(k, "")
 	}
 }
+
+// testGatewayKey is long enough to pass MinGatewayKeyLen.
+const testGatewayKey = "0123456789abcdef0123456789abcdef"
 
 func TestLoad_DefaultsStdio(t *testing.T) {
 	clearEnv(t)
@@ -63,21 +69,50 @@ func TestLoad_DefaultsStdio(t *testing.T) {
 	}
 }
 
-func TestLoad_HTTPWithoutAdminToken(t *testing.T) {
+// HTTP mode has no anonymous variant: without a gateway key anyone who can
+// reach the port could mint sessions, so the server refuses to start.
+func TestLoad_HTTPRequiresGatewayKey(t *testing.T) {
 	clearEnv(t)
 	t.Setenv("TRANSPORT", "http")
+	_, err := Load()
+	if err == nil {
+		t.Fatal("Load: want error without GATEWAY_KEY")
+	}
+	if !strings.Contains(err.Error(), "GATEWAY_KEY") {
+		t.Errorf("error %q should mention GATEWAY_KEY", err)
+	}
+}
 
-	// ADMIN_TOKEN is optional: the admin API is then anonymous and relies
-	// on the ingress. Session tokens still gate /mcp and /media.
+func TestLoad_HTTPRejectsShortGatewayKeyWithoutEchoingIt(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("TRANSPORT", "http")
+	t.Setenv("GATEWAY_KEY", "hunter2-hunter2")
+	_, err := Load()
+	if err == nil {
+		t.Fatal("Load: want error for a short GATEWAY_KEY")
+	}
+	if strings.Contains(err.Error(), "hunter2") {
+		t.Errorf("error leaks the key: %v", err)
+	}
+}
+
+func TestLoad_HTTPWithGatewayKey(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("TRANSPORT", "http")
+	t.Setenv("GATEWAY_KEY", testGatewayKey)
+
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.AdminToken != "" {
-		t.Errorf("AdminToken = %q, want empty", cfg.AdminToken)
+	if cfg.GatewayKey != testGatewayKey {
+		t.Errorf("GatewayKey = %q", cfg.GatewayKey)
 	}
 	if cfg.MaxSessions != DefaultMaxSessions {
 		t.Errorf("MaxSessions = %d, want %d", cfg.MaxSessions, DefaultMaxSessions)
+	}
+	if cfg.SessionIdleTTL != 0 {
+		t.Errorf("SessionIdleTTL = %s, want 0 (never)", cfg.SessionIdleTTL)
 	}
 	if cfg.StdioSession != "default" {
 		t.Errorf("StdioSession = %q, want default", cfg.StdioSession)
@@ -90,21 +125,91 @@ func TestLoad_HTTPWithoutAdminToken(t *testing.T) {
 	}
 }
 
-func TestLoad_AdminTokenAndMaxSessions(t *testing.T) {
+func TestLoad_GatewayKeyFile(t *testing.T) {
+	clearEnv(t)
+	path := filepath.Join(t.TempDir(), "gateway_key")
+	if err := os.WriteFile(path, []byte(testGatewayKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TRANSPORT", "http")
+	t.Setenv("GATEWAY_KEY_FILE", path)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.GatewayKey != testGatewayKey {
+		t.Errorf("GatewayKey = %q, want the file's content without its newline", cfg.GatewayKey)
+	}
+
+	t.Setenv("GATEWAY_KEY", testGatewayKey)
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "not both") {
+		t.Errorf("both GATEWAY_KEY and GATEWAY_KEY_FILE: err = %v, want a 'not both' error", err)
+	}
+
+	t.Setenv("GATEWAY_KEY", "")
+	t.Setenv("GATEWAY_KEY_FILE", filepath.Join(t.TempDir(), "missing"))
+	if _, err := Load(); err == nil {
+		t.Error("missing GATEWAY_KEY_FILE: want error")
+	}
+}
+
+func TestLoad_StdioIgnoresGatewayKey(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("TRANSPORT", "stdio")
+	t.Setenv("GATEWAY_KEY_FILE", filepath.Join(t.TempDir(), "missing"))
+	if _, err := Load(); err != nil {
+		t.Fatalf("Load: %v; stdio has no HTTP surface to guard", err)
+	}
+}
+
+func TestLoad_MaxSessionsAndIdleTTL(t *testing.T) {
 	clearEnv(t)
 	t.Setenv("TRANSPORT", "http")
-	t.Setenv("ADMIN_TOKEN", "secret")
+	t.Setenv("GATEWAY_KEY", testGatewayKey)
 	t.Setenv("MAX_SESSIONS", "3")
+	t.Setenv("SESSION_IDLE_TTL", "720h")
 
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.AdminToken != "secret" {
-		t.Errorf("AdminToken = %q", cfg.AdminToken)
-	}
 	if cfg.MaxSessions != 3 {
 		t.Errorf("MaxSessions = %d", cfg.MaxSessions)
+	}
+	if cfg.SessionIdleTTL != 720*time.Hour {
+		t.Errorf("SessionIdleTTL = %s", cfg.SessionIdleTTL)
+	}
+}
+
+func TestLoad_SessionIdleTTLRejectsBadValues(t *testing.T) {
+	for _, v := range []string{"-1h", "30m", "1 day"} {
+		t.Run(v, func(t *testing.T) {
+			clearEnv(t)
+			t.Setenv("TRANSPORT", "http")
+			t.Setenv("GATEWAY_KEY", testGatewayKey)
+			t.Setenv("SESSION_IDLE_TTL", v)
+			if _, err := Load(); err == nil {
+				t.Fatalf("Load: want error for SESSION_IDLE_TTL=%q", v)
+			}
+		})
+	}
+}
+
+// ADMIN_TOKEN is refused by name: silently ignoring it would leave an
+// operator believing a credential is in force that no longer exists.
+func TestLoad_LegacyAdminTokenFatal(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("TRANSPORT", "http")
+	t.Setenv("GATEWAY_KEY", testGatewayKey)
+	t.Setenv("ADMIN_TOKEN", "secret")
+	_, err := Load()
+	if err == nil {
+		t.Fatal("Load: want error, got nil")
+	}
+	for _, want := range []string{"ADMIN_TOKEN", "GATEWAY_KEY", "README"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q should mention %q", err, want)
+		}
 	}
 }
 
@@ -122,7 +227,7 @@ func TestLoad_LegacyAuthTokenFatal(t *testing.T) {
 			if err == nil {
 				t.Fatal("Load: want error, got nil")
 			}
-			for _, want := range []string{"AUTH_TOKEN", "POST /sessions", "README"} {
+			for _, want := range []string{"AUTH_TOKEN", "GATEWAY_KEY", "README"} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("error %q should mention %q", err, want)
 				}
@@ -217,14 +322,14 @@ func TestLoad_HTTPAnyMTLSFatal(t *testing.T) {
 		{"only key", "", "", "/key", "", []string{"MTLS_KEY_FILE", "not implemented"}},
 		{"CA+cert", "/ca", "/cert", "", "", []string{"MTLS_CA_FILE", "MTLS_CERT_FILE"}},
 		{"full trio", "/ca", "/cert", "/key", "", []string{"MTLS_CA_FILE", "MTLS_CERT_FILE", "MTLS_KEY_FILE"}},
-		{"full trio with admin token", "/ca", "/cert", "/key", "secret", []string{"MTLS_KEY_FILE", "not implemented"}},
-		{"partial with admin token", "/ca", "", "", "secret", []string{"MTLS_CA_FILE", "not implemented"}},
+		{"full trio with gateway key", "/ca", "/cert", "/key", testGatewayKey, []string{"MTLS_KEY_FILE", "not implemented"}},
+		{"partial with gateway key", "/ca", "", "", testGatewayKey, []string{"MTLS_CA_FILE", "not implemented"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			clearEnv(t)
 			t.Setenv("TRANSPORT", "http")
-			t.Setenv("ADMIN_TOKEN", tc.token)
+			t.Setenv("GATEWAY_KEY", tc.token)
 			t.Setenv("MTLS_CA_FILE", tc.ca)
 			t.Setenv("MTLS_CERT_FILE", tc.c)
 			t.Setenv("MTLS_KEY_FILE", tc.k)
@@ -260,7 +365,7 @@ func TestLoad_StdioIgnoresMTLS(t *testing.T) {
 func TestLoad_StdioNoAuthRequired(t *testing.T) {
 	clearEnv(t)
 	t.Setenv("TRANSPORT", "stdio")
-	// No ADMIN_TOKEN, no MTLS — must succeed.
+	// No GATEWAY_KEY, no MTLS — must succeed.
 	if _, err := Load(); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
@@ -349,6 +454,7 @@ func TestLoad_EnablePprofInvalid(t *testing.T) {
 func TestLoad_TransportCaseInsensitive(t *testing.T) {
 	clearEnv(t)
 	t.Setenv("TRANSPORT", "HTTP")
+	t.Setenv("GATEWAY_KEY", testGatewayKey)
 
 	cfg, err := Load()
 	if err != nil {
