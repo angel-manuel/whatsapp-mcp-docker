@@ -7,7 +7,7 @@
 # ---- Builder -----------------------------------------------------------------
 # Version inline, not behind an ARG — see the note in Dockerfile: a ${...} tag
 # is unparseable to Dependabot and would opt this image out of digest updates.
-FROM golang:1.27-bookworm@sha256:dc0963f32053e4bc451d24d87e3892d42d01021b61f093e98eb95c0352bb84b0 AS builder
+FROM golang:1.27-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS builder
 
 WORKDIR /src
 
@@ -28,7 +28,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
       ./cmd/whatsapp-mcp
 
 # ---- Runtime -----------------------------------------------------------------
-FROM debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 # ffmpeg covers the `send_audio_message` transcode path; ca-certificates is
 # required for TLS to WhatsApp; tini keeps signal forwarding and zombie reaping
