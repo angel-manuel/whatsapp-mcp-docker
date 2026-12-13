@@ -19,6 +19,10 @@ type Record struct {
 	ID        string
 	Hash      TokenHash
 	CreatedAt time.Time
+	// LastActive is the last authenticated request routed to the session,
+	// persisted at most once per activityPersistInterval. Rows from before
+	// 0.9 start out at CreatedAt.
+	LastActive time.Time
 }
 
 // Registry persists the session id → token-hash mapping: in a small SQLite
@@ -31,19 +35,29 @@ type Registry struct {
 
 const registrySchemaSQLite = `
 CREATE TABLE IF NOT EXISTS sessions (
-	id         TEXT    PRIMARY KEY,
-	token_hash BLOB    NOT NULL UNIQUE,
-	created_at INTEGER NOT NULL
+	id          TEXT    PRIMARY KEY,
+	token_hash  BLOB    NOT NULL UNIQUE,
+	created_at  INTEGER NOT NULL,
+	last_active INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 `
 
 const registrySchemaPostgres = `
 CREATE TABLE IF NOT EXISTS sessions (
-	id         TEXT   PRIMARY KEY,
-	token_hash BYTEA  NOT NULL UNIQUE,
-	created_at BIGINT NOT NULL
+	id          TEXT   PRIMARY KEY,
+	token_hash  BYTEA  NOT NULL UNIQUE,
+	created_at  BIGINT NOT NULL,
+	last_active BIGINT NOT NULL DEFAULT 0
 );
 `
+
+// lastActiveColumn upgrades a 0.8 registry, which has no last_active.
+// SQLite has no ADD COLUMN IF NOT EXISTS, so migrateLastActive probes for
+// the column before running this.
+var lastActiveColumn = map[dbutil.Dialect]string{
+	dbutil.SQLite:   `ALTER TABLE sessions ADD COLUMN last_active INTEGER NOT NULL DEFAULT 0`,
+	dbutil.Postgres: `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_active BIGINT NOT NULL DEFAULT 0`,
+}
 
 // OpenRegistry opens (creating if needed) the registry database at path.
 func OpenRegistry(ctx context.Context, path string) (*Registry, error) {
@@ -81,7 +95,30 @@ func newRegistry(ctx context.Context, db *sql.DB, dialect dbutil.Dialect, ddl st
 		_ = db.Close()
 		return nil, fmt.Errorf("sessions: migrate registry: %w", err)
 	}
+	if err := migrateLastActive(ctx, wrapped, dialect); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return &Registry{db: wrapped}, nil
+}
+
+// migrateLastActive adds the last_active column to a registry created by
+// 0.8 and backfills it from created_at, so an upgraded session's idle clock
+// starts at its creation rather than at the epoch.
+func migrateLastActive(ctx context.Context, db *dbutil.Database, dialect dbutil.Dialect) error {
+	rows, err := db.Query(ctx, `SELECT last_active FROM sessions LIMIT 0`)
+	if err == nil {
+		_ = rows.Close()
+	} else {
+		if _, err := db.Exec(ctx, lastActiveColumn[dialect]); err != nil {
+			return fmt.Errorf("sessions: add last_active: %w", err)
+		}
+	}
+	if _, err := db.Exec(ctx,
+		`UPDATE sessions SET last_active = created_at WHERE last_active = 0`); err != nil {
+		return fmt.Errorf("sessions: backfill last_active: %w", err)
+	}
+	return nil
 }
 
 // DB returns the registry's pool. On Postgres the session storage uses it
@@ -92,21 +129,38 @@ func (r *Registry) DB() *sql.DB { return r.db.RawDB }
 // unlikely, the token hash) is already registered.
 var ErrDuplicate = errors.New("sessions: already registered")
 
-// Insert registers a session.
+// Insert registers a session. The uniqueness of id and token_hash is
+// enforced by the database itself, so two concurrent inserts of the same
+// session cannot both succeed: the loser gets ErrDuplicate.
 func (r *Registry) Insert(ctx context.Context, rec Record) error {
-	var n int
-	if err := r.db.QueryRow(ctx,
-		`SELECT COUNT(*) FROM sessions WHERE id = $1 OR token_hash = $2`,
-		rec.ID, rec.Hash[:]).Scan(&n); err != nil {
-		return fmt.Errorf("sessions: registry lookup: %w", err)
+	lastActive := rec.LastActive
+	if lastActive.IsZero() {
+		lastActive = rec.CreatedAt
 	}
-	if n > 0 {
+	res, err := r.db.Exec(ctx,
+		`INSERT INTO sessions (id, token_hash, created_at, last_active) VALUES ($1, $2, $3, $4)
+		 ON CONFLICT DO NOTHING`,
+		rec.ID, rec.Hash[:], rec.CreatedAt.Unix(), lastActive.Unix())
+	if err != nil {
+		return fmt.Errorf("sessions: registry insert: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("sessions: registry insert: %w", err)
+	}
+	if n == 0 {
 		return ErrDuplicate
 	}
+	return nil
+}
+
+// Touch records activity on a session. Touching an unknown id is not an
+// error: the session may have been deleted since the request was routed.
+func (r *Registry) Touch(ctx context.Context, id string, at time.Time) error {
 	if _, err := r.db.Exec(ctx,
-		`INSERT INTO sessions (id, token_hash, created_at) VALUES ($1, $2, $3)`,
-		rec.ID, rec.Hash[:], rec.CreatedAt.Unix()); err != nil {
-		return fmt.Errorf("sessions: registry insert: %w", err)
+		`UPDATE sessions SET last_active = $2 WHERE id = $1 AND last_active < $2`,
+		id, at.Unix()); err != nil {
+		return fmt.Errorf("sessions: registry touch: %w", err)
 	}
 	return nil
 }
@@ -122,7 +176,7 @@ func (r *Registry) Delete(ctx context.Context, id string) error {
 // All returns every registered session, ordered by id.
 func (r *Registry) All(ctx context.Context) ([]Record, error) {
 	rows, err := r.db.Query(ctx,
-		`SELECT id, token_hash, created_at FROM sessions ORDER BY id`)
+		`SELECT id, token_hash, created_at, last_active FROM sessions ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("sessions: registry list: %w", err)
 	}
@@ -130,11 +184,11 @@ func (r *Registry) All(ctx context.Context) ([]Record, error) {
 	var out []Record
 	for rows.Next() {
 		var (
-			rec  Record
-			hash []byte
-			ts   int64
+			rec    Record
+			hash   []byte
+			ts, la int64
 		)
-		if err := rows.Scan(&rec.ID, &hash, &ts); err != nil {
+		if err := rows.Scan(&rec.ID, &hash, &ts, &la); err != nil {
 			return nil, fmt.Errorf("sessions: registry scan: %w", err)
 		}
 		if len(hash) != len(rec.Hash) {
@@ -142,6 +196,10 @@ func (r *Registry) All(ctx context.Context) ([]Record, error) {
 		}
 		copy(rec.Hash[:], hash)
 		rec.CreatedAt = time.Unix(ts, 0).UTC()
+		rec.LastActive = time.Unix(la, 0).UTC()
+		if la == 0 {
+			rec.LastActive = rec.CreatedAt
+		}
 		out = append(out, rec)
 	}
 	return out, rows.Err()

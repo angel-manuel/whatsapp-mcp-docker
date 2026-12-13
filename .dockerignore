@@ -12,3 +12,7 @@ coverage.html
 *.test
 *.out
 *.md
+# Local dev secrets minted by `make run-master`
+.auth_token
+.admin_token
+.gateway_key

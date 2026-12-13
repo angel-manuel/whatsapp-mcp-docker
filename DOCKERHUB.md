@@ -5,7 +5,7 @@ server for AI agents (Claude Code, Cursor, any MCP HTTP client). Pull the
 image, run it, and your agent pairs the phone and controls WhatsApp — all
 through MCP.
 
-Built on [`whatsmeow`](https://github.com/tulir/whatsmeow). Ships 34
+Built on [`whatsmeow`](https://github.com/tulir/whatsmeow). Ships 35
 MCP tools today (cache-backed chat / message reads, contact and group
 lookup, `send_message`, `send_file`, `send_audio_message`,
 `send_reaction`, polls, `download_media`,
@@ -33,45 +33,49 @@ Both variants are multi-arch: `linux/amd64`, `linux/arm64`.
 ## Quick start
 
 One container hosts many WhatsApp sessions — one per linked phone, each
-with its own bearer token, identity, cache and media.
+with its own bearer token, identity, cache and media. Every request sends
+the deployment's `X-Gateway-Key` plus `Authorization: Bearer <session token>`;
+the token is chosen by the client, and its first `POST /mcp` creates the
+session.
 
 ### 1. Run the container
 
 ```bash
 mkdir -p ~/whatsapp-mcp
-( umask 077 && openssl rand -hex 32 > ~/whatsapp-mcp/.admin_token )
+( umask 077 && openssl rand -hex 32 > ~/whatsapp-mcp/.gateway_key )
 
 docker run -d \
   --name whatsapp-mcp \
   --restart unless-stopped \
   -p 8081:8081 \
   -v whatsapp-mcp-data:/data \
-  -e ADMIN_TOKEN="$(cat ~/whatsapp-mcp/.admin_token)" \
+  -e GATEWAY_KEY="$(cat ~/whatsapp-mcp/.gateway_key)" \
   docker.io/angelmanuel/whatsapp-mcp:latest
 ```
 
-- `8081` — MCP HTTP transport, media byte routes and the `/sessions` admin API.
+- `8081` — MCP HTTP transport, media byte routes and the `/sessions` operator API.
+  Without `GATEWAY_KEY` (≥ 32 characters) the server refuses to start.
 - `/data` — the only writable volume; holds `sessions.db` and one
   `sessions/<id>/` directory per session. Preserve it across restarts to
   keep paired sessions.
 
-### 2. Create a session
+### 2. Mint a session token
 
 ```bash
-curl -s -X POST http://localhost:8081/sessions \
-  -H "Authorization: Bearer $(cat ~/whatsapp-mcp/.admin_token)" \
-  -d '{"id":"me"}'
-# {"id":"me","token":"<session token>","adopted":false}
+( umask 077 && openssl rand -base64 32 | tr '+/' '-_' | tr -d '=' > ~/whatsapp-mcp/.me_token )
 ```
 
-The token is shown once; the server stores only its hash. `GET /sessions`
-lists sessions and their status; `DELETE /sessions/{id}` unlinks and wipes one.
+Any 32–512 random-looking characters of `A-Z a-z 0-9 - . _ ~` work. The
+server stores only its hash. `GET /sessions` lists sessions and their
+status; `DELETE /sessions/{id}` unlinks and wipes one, as does the
+`session_close` tool from inside a session.
 
 ### 3. Configure the MCP in Claude Code
 
 ```bash
 claude mcp add --transport http whatsapp http://localhost:8081/mcp \
-  --header "Authorization: Bearer <session token>" \
+  --header "X-Gateway-Key: $(cat ~/whatsapp-mcp/.gateway_key)" \
+  --header "Authorization: Bearer $(cat ~/whatsapp-mcp/.me_token)" \
   --scope user
 ```
 
@@ -85,9 +89,14 @@ WhatsApp → Linked devices → **Link a device**. Claude polls
 
 For project-scoped wiring (committed alongside a repo), use
 `--scope project`; that writes to `./.mcp.json`. Don't commit the
-token — the `Bearer ${WHATSAPP_MCP_AUTH_TOKEN}` form works once you
-export the variable in the shell that launches Claude Code.
+secrets — the `${WHATSAPP_MCP_GATEWAY_KEY}` and
+`Bearer ${WHATSAPP_MCP_AUTH_TOKEN}` forms work once you export the
+variables in the shell that launches Claude Code.
 
+> **Upgrading from 0.8?** `ADMIN_TOKEN` and `POST /sessions` are gone; set
+> `GATEWAY_KEY` and send it as `X-Gateway-Key`. Existing sessions and tokens
+> keep working. See "Upgrading from 0.8" in the GitHub README.
+>
 > **Upgrading from 0.7?** `AUTH_TOKEN` is gone and the `/data` layout
 > moved; see "Upgrading from 0.7" in the GitHub README. No re-pairing needed.
 
@@ -99,11 +108,13 @@ export the variable in the shell that launches Claude Code.
 
 | Var | Default | Notes |
 |---|---|---|
-| `TRANSPORT` | `http` | `http` (many sessions, admin API) or `stdio` (one session, `STDIO_SESSION`). |
+| `TRANSPORT` | `http` | `http` (many sessions behind `GATEWAY_KEY`) or `stdio` (one session, `STDIO_SESSION`, no keys). |
 | `PORT` | `8081` | Serves `/mcp`, the media byte routes (`POST /media`, `GET /media/<sha256>`), `/sessions` and `/healthz`. |
 | `DATA_DIR` | `/data` | Persistent state: `sessions.db` (ids → token hashes) and `sessions/<id>/` (`session.db`, `cache.db`, `media/`). |
-| `ADMIN_TOKEN` | *(unset)* | Bearer token for `/sessions`. **Unset leaves the admin API anonymous** — restrict it at the ingress. |
-| `MAX_SESSIONS` | `20` | Cap on hosted sessions. |
+| `GATEWAY_KEY` | — | **Required in http mode**, ≥ 32 characters. Every request but `/healthz` must send it as `X-Gateway-Key`. |
+| `GATEWAY_KEY_FILE` | *(unset)* | File holding the gateway key, instead of `GATEWAY_KEY`. |
+| `SESSION_IDLE_TTL` | *(unset)* | Go duration ≥ `1h` (e.g. `720h`): idle sessions are logged out and deleted. Unpaired sessions count as idle from creation. Unset = never. |
+| `MAX_SESSIONS` | `20` | Cap on hosted sessions; a new token beyond it gets `503`. |
 | `STDIO_SESSION` | `default` | The one session served in stdio mode. |
 | `MTLS_CA_FILE` / `MTLS_CERT_FILE` / `MTLS_KEY_FILE` | *(unset)* | **Not implemented.** Setting any of them is a fatal startup error — there is no TLS listener. Terminate TLS in a reverse proxy. |
 | `WHATSAPP_DEVICE_NAME` | `whatsapp-mcp` | Label shown on the user's phone. |
@@ -115,16 +126,16 @@ export the variable in the shell that launches Claude Code.
 | `MEDIA_MAX_UPLOAD_BYTES` | `104857600` | Largest single `POST /media` body; over it the request is refused with `413`. |
 | `FFMPEG_PATH` | `/usr/bin/ffmpeg` | Where `send_audio_message` looks for ffmpeg to transcode non-Opus audio. Present in `-slim`, absent in the distroless image (where non-Opus audio is refused). |
 
-In production, deliver `ADMIN_TOKEN` as a tmpfs-mounted file referenced by
-path, not via `-e` — `-e` exposes the secret to anyone who can read
-`/proc/<pid>/environ`.
+In production, deliver the gateway key as a tmpfs-mounted file named by
+`GATEWAY_KEY_FILE`, not via `-e` — `-e` exposes the secret to anyone who
+can read `/proc/<pid>/environ`.
 
 The server speaks plaintext HTTP. Anything needing transport encryption or
 client-certificate auth must front it with a reverse proxy.
 
 ## Tools
 
-34 MCP tools today: cache-backed chat / message reads
+35 MCP tools today: cache-backed chat / message reads
 (`list_chats`, `list_conversations`, `get_chat`, `list_messages`,
 `get_message_context`, `get_last_interaction`, `get_contact_chats`,
 `get_direct_chat_by_contact`, `get_conversation`), contacts (`search_contacts`,
@@ -136,7 +147,8 @@ polls (`send_poll`, `vote_poll`, `get_poll_results`),
 (`set_status_message`, `send_presence`, `send_chat_presence`,
 `subscribe_presence`, `set_disappearing_timer`,
 `set_default_disappearing_timer`, `mark_read`), and the native `ping`,
-`cache_sync`, `cache_sync_status`, `pairing_start`, `pairing_complete`.
+`cache_sync`, `cache_sync_status`, `pairing_start`, `pairing_complete`,
+and the destructive `session_close` (unlink and delete this session).
 Every message-returning read tool also reports the emoji reactions on each
 message.
 Full coverage matrix and

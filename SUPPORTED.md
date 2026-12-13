@@ -56,6 +56,7 @@ These read from the local SQLite cache; whatsmeow itself isn't called.
 | Start a pair flow                            | `pairing_start`       | `StartPairing`, `PairPhone`                                   |
 | Poll an in-progress pair flow                | `pairing_complete`    | `PairWaitNext` / `PairLatest`                                 |
 | Reconcile the cache against the server       | `cache_sync`          | `GetJoinedGroups`, `GetSubscribedNewsletters`, `FetchAppState` |
+| Close this session (unlink + delete its data) | `session_close`      | `Logout` (best-effort, when connected), then the same wipe as `DELETE /sessions/{id}`. HTTP mode only; destructive, requires `confirm:true` |
 
 `set_status_message`, `send_presence`, `send_chat_presence`,
 `subscribe_presence`, `set_disappearing_timer`,
@@ -123,7 +124,9 @@ as a contact who is offline.
 
 ### HTTP routes (not MCP)
 
-Mounted on the same listener and behind the same bearer auth as `/mcp`. This
+Mounted on the same listener and behind the same `X-Gateway-Key` and bearer
+auth as `/mcp` (unlike `POST /mcp`, an unknown bearer here is `401`: media
+routes never create a session). This
 is not a general-purpose API: the only non-MCP routes are the one thing MCP
 structurally cannot do, which is transfer bytes — out and in. The former `internal/admin`
 package and its `:8082` surface were removed in `99b0ce7`; pairing and health

@@ -4,6 +4,7 @@
       "type": "http",
       "url": "http://localhost:8081/mcp",
       "headers": {
+        "X-Gateway-Key": "${WHATSAPP_MCP_GATEWAY_KEY}",
         "Authorization": "Bearer ${WHATSAPP_MCP_AUTH_TOKEN}"
       }
     }

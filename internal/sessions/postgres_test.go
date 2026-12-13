@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -138,28 +139,29 @@ func TestPostgres_ManagerCreateAdoptDelete(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = mgr.Close() })
 
-	id := pgID(t, "m")
-	schema := pgdb.SessionSchema(id)
-	created, err := mgr.Create(ctx, id)
+	// Lazy creation: the id derives from the token, so the test schema is
+	// cleaned up under that id.
+	tok, err := NewToken()
 	if err != nil {
-		t.Fatalf("Create: %v", err)
+		t.Fatal(err)
 	}
-	if created.Adopted {
-		t.Error("fresh session reported as adopted")
+	id := SessionIDForToken(tok)
+	t.Cleanup(func() { _ = pgdb.DropSchema(context.Background(), reg.DB(), pgdb.SessionSchema(id)) })
+	schema := pgdb.SessionSchema(id)
+	if _, _, err := mgr.Resolve(ctx, tok, true); err != nil {
+		t.Fatalf("Resolve(create): %v", err)
 	}
 	if ok, _ := pgdb.SchemaExists(ctx, reg.DB(), schema); !ok {
 		t.Fatalf("schema %s not created", schema)
 	}
-	if _, inst, found := mgr.Lookup(created.Token); !found || inst == nil {
-		t.Fatal("token does not resolve to the session")
+	if got, inst, err := mgr.Resolve(ctx, tok, false); err != nil || got != id || inst == nil {
+		t.Fatalf("token does not resolve to the session: (%q, %v, %v)", got, inst, err)
 	}
 	recs, err := reg.All(ctx)
 	if err != nil || len(recs) != 1 || recs[0].ID != id {
 		t.Fatalf("registry = %+v, %v; want one row for %s", recs, err, id)
 	}
 
-	// The schema outlives a restart; a new Manager would adopt it, and
-	// until then it is an orphan.
 	if _, err := mgr.Delete(ctx, id); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
@@ -170,7 +172,8 @@ func TestPostgres_ManagerCreateAdoptDelete(t *testing.T) {
 		t.Fatalf("Delete left the media directory behind: %v", err)
 	}
 
-	// Pre-existing state is adopted, not overwritten.
+	// Pre-existing state is adopted, not overwritten; until then it is an
+	// orphan.
 	pre, err := Open(id, filepath.Join(root, id), opts)
 	if err != nil {
 		t.Fatalf("pre-create session state: %v", err)
@@ -187,11 +190,102 @@ func TestPostgres_ManagerCreateAdoptDelete(t *testing.T) {
 	if !foundOrphan {
 		t.Errorf("Orphans = %v, want it to list %s", orphans, schema)
 	}
-	adopted, err := mgr.Create(ctx, id)
-	if err != nil {
-		t.Fatalf("Create over existing schema: %v", err)
+	if _, _, err := mgr.Resolve(ctx, tok, true); err != nil {
+		t.Fatalf("Resolve over existing schema: %v", err)
 	}
-	if !adopted.Adopted {
-		t.Error("existing schema not reported as adopted")
+}
+
+// Concurrent first use against Postgres: one session, one registry row,
+// one schema — and the registry's unique constraints back that up.
+func TestPostgres_ConcurrentFirstUseCreatesOnce(t *testing.T) {
+	pgtest.SkipUnlessEnabled(t)
+	ctx := context.Background()
+	regSchema := pgtest.RandomName(t, "test_registry_")
+	reg, err := openPostgresRegistry(ctx, pgtest.URL(), regSchema)
+	if err != nil {
+		t.Fatalf("open registry: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = pgdb.DropSchema(context.Background(), reg.DB(), regSchema)
+		_ = reg.Close()
+	})
+	opts := pgOptions()
+	mgr := NewManager(reg, t.TempDir(), 5,
+		func(id, dir string) (Instance, error) { return Open(id, dir, opts) },
+		quietLogger()).WithStorage(PostgresStorage{DB: reg.DB()})
+	if err := mgr.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	tok, err := NewToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := SessionIDForToken(tok)
+	t.Cleanup(func() { _ = pgdb.DropSchema(context.Background(), reg.DB(), pgdb.SessionSchema(id)) })
+
+	const n = 8
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	for i := range n {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, _, errs[i] = mgr.Resolve(ctx, tok, true)
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+	}
+	recs, err := reg.All(ctx)
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("registry = %+v, %v; want exactly one row", recs, err)
+	}
+	if err := reg.Insert(ctx, Record{ID: id, Hash: HashToken(tok), CreatedAt: time.Now()}); !errors.Is(err, ErrDuplicate) {
+		t.Errorf("duplicate Insert: err = %v, want ErrDuplicate", err)
+	}
+	if err := reg.Touch(ctx, id, time.Now().Add(time.Hour)); err != nil {
+		t.Errorf("Touch: %v", err)
+	}
+}
+
+// A 0.8 registry on Postgres gains last_active, backfilled from created_at.
+func TestPostgres_RegistryMigratesFrom08(t *testing.T) {
+	pgtest.SkipUnlessEnabled(t)
+	ctx := context.Background()
+	schema := pgtest.RandomName(t, "test_registry_")
+	db, err := pgdb.Open(ctx, pgtest.URL(), schema, 1)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = pgdb.DropSchema(context.Background(), db, schema)
+		_ = db.Close()
+	})
+	hash := HashToken("legacy")
+	if _, err := db.ExecContext(ctx, `CREATE TABLE sessions (
+		id TEXT PRIMARY KEY, token_hash BYTEA NOT NULL UNIQUE, created_at BIGINT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO sessions VALUES ('me', $1, 1700000000)`, hash[:]); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		reg, err := openPostgresRegistry(ctx, pgtest.URL(), schema)
+		if err != nil {
+			t.Fatalf("open registry: %v", err)
+		}
+		recs, err := reg.All(ctx)
+		_ = reg.Close()
+		if err != nil || len(recs) != 1 {
+			t.Fatalf("All = %+v, %v", recs, err)
+		}
+		if want := time.Unix(1700000000, 0).UTC(); !recs[0].LastActive.Equal(want) {
+			t.Errorf("LastActive = %s, want %s", recs[0].LastActive, want)
+		}
 	}
 }

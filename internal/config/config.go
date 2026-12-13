@@ -31,13 +31,16 @@ type Config struct {
 	DataDir   string
 	LogLevel  string
 	LogFormat string
-	// AdminToken, when set, is required as a bearer token on the /sessions
-	// admin API. Empty leaves that API anonymous: it is defence in depth
-	// behind the ingress, which is expected to restrict it.
-	AdminToken string
+	// GatewayKey is the deployment-wide key every HTTP request except
+	// /healthz must present in X-Gateway-Key. Mandatory in HTTP mode;
+	// ignored in stdio mode. Read from GATEWAY_KEY or GATEWAY_KEY_FILE.
+	GatewayKey string
 	// MaxSessions caps how many WhatsApp sessions this process hosts. Each
 	// one holds a live websocket and its own database handles.
 	MaxSessions int
+	// SessionIdleTTL, when positive, deletes sessions idle for this long
+	// (see sessions.Manager.Sweep). Zero never deletes them.
+	SessionIdleTTL time.Duration
 	// DatabaseURL, when set to a postgres:// URL, moves the session registry
 	// and every session's whatsmeow store and cache into Postgres, one
 	// schema per session. Media still lives under DataDir. Empty keeps
@@ -46,15 +49,20 @@ type Config struct {
 	// StdioSession names the single session served in stdio mode, which has
 	// no HTTP admin API to create one. It is created on first start.
 	StdioSession string
-	// legacyAuthToken records that the removed AUTH_TOKEN variable is still
-	// set, so Validate can refuse to start instead of silently ignoring it.
-	legacyAuthToken bool
-	MTLSCAFile      string
-	MTLSCertFile    string
-	MTLSKeyFile     string
-	PairDeviceName  string
-	FFmpegPath      string
-	EnablePprof     bool
+	// legacyAuthToken and legacyAdminToken record that the removed
+	// AUTH_TOKEN / ADMIN_TOKEN variables are still set, so Validate can
+	// refuse to start instead of silently ignoring them.
+	legacyAuthToken  bool
+	legacyAdminToken bool
+	// gatewayKeyErr is a GATEWAY_KEY / GATEWAY_KEY_FILE problem found while
+	// loading, reported by Validate only in HTTP mode.
+	gatewayKeyErr  error
+	MTLSCAFile     string
+	MTLSCertFile   string
+	MTLSKeyFile    string
+	PairDeviceName string
+	FFmpegPath     string
+	EnablePprof    bool
 
 	// MediaMaxBytes caps the total size of the downloaded-media store at
 	// {DataDir}/media. Zero disables the cap. Enforced by evicting the
@@ -86,6 +94,14 @@ const DefaultMediaMaxUploadBytes int64 = 100 << 20
 // DefaultMaxSessions is the out-of-the-box cap on hosted sessions.
 const DefaultMaxSessions = 20
 
+// MinGatewayKeyLen is the shortest GATEWAY_KEY accepted: 32 characters,
+// e.g. `openssl rand -hex 32` (64) comfortably clears it.
+const MinGatewayKeyLen = 32
+
+// MinSessionIdleTTL is the shortest non-zero SESSION_IDLE_TTL accepted.
+// Below it the sweeper would race ordinary pauses in use.
+const MinSessionIdleTTL = time.Hour
+
 // SessionsDir holds one subdirectory per session, each laid out the way
 // DATA_DIR itself was before multi-session: session.db, cache.db, media/.
 func (c *Config) SessionsDir() string {
@@ -109,7 +125,6 @@ func Load() (*Config, error) {
 		DataDir:        getEnv("DATA_DIR", "/data"),
 		LogLevel:       strings.ToLower(getEnv("LOG_LEVEL", "info")),
 		LogFormat:      strings.ToLower(getEnv("LOG_FORMAT", "json")),
-		AdminToken:     os.Getenv("ADMIN_TOKEN"),
 		DatabaseURL:    os.Getenv("DATABASE_URL"),
 		StdioSession:   getEnv("STDIO_SESSION", "default"),
 		MTLSCAFile:     os.Getenv("MTLS_CA_FILE"),
@@ -120,6 +135,8 @@ func Load() (*Config, error) {
 	}
 
 	_, cfg.legacyAuthToken = lookupNonEmpty("AUTH_TOKEN")
+	_, cfg.legacyAdminToken = lookupNonEmpty("ADMIN_TOKEN")
+	cfg.GatewayKey, cfg.gatewayKeyErr = loadGatewayKey()
 
 	var err error
 	if cfg.Port, err = getEnvInt("PORT", 8081); err != nil {
@@ -143,6 +160,9 @@ func Load() (*Config, error) {
 	if cfg.MediaMaxUploadBytes, err = getEnvInt64("MEDIA_MAX_UPLOAD_BYTES", DefaultMediaMaxUploadBytes); err != nil {
 		return nil, err
 	}
+	if cfg.SessionIdleTTL, err = getEnvDuration("SESSION_IDLE_TTL", 0); err != nil {
+		return nil, err
+	}
 
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -152,10 +172,38 @@ func Load() (*Config, error) {
 
 // ErrLegacyAuthToken is returned when the pre-multi-session AUTH_TOKEN
 // variable is still set. The single shared token no longer exists: each
-// session has its own, issued by POST /sessions.
+// session is selected by its own bearer token.
 var ErrLegacyAuthToken = errors.New("AUTH_TOKEN was removed in the multi-session release: " +
-	"each session now has its own token from POST /sessions, and ADMIN_TOKEN guards that API. " +
+	"each session is now selected by its own bearer token, and GATEWAY_KEY guards the whole HTTP surface. " +
 	"Unset AUTH_TOKEN and follow \"Upgrading from 0.7\" in README.md to migrate an existing /data volume")
+
+// ErrLegacyAdminToken is returned when the 0.8 ADMIN_TOKEN variable is
+// still set. Its job — guarding /sessions — is now done by GATEWAY_KEY,
+// which guards every route; ignoring it silently could leave an operator
+// believing a credential is in force that no longer exists.
+var ErrLegacyAdminToken = errors.New("ADMIN_TOKEN was removed in 0.9: GATEWAY_KEY (sent as X-Gateway-Key) " +
+	"now guards every HTTP route, /sessions included. Unset ADMIN_TOKEN and set GATEWAY_KEY; " +
+	"see \"Upgrading from 0.8\" in README.md")
+
+// loadGatewayKey reads GATEWAY_KEY or GATEWAY_KEY_FILE (one trailing
+// newline stripped). Setting both is an error: which one wins would be a
+// guess.
+func loadGatewayKey() (string, error) {
+	key, keySet := lookupNonEmpty("GATEWAY_KEY")
+	path, fileSet := lookupNonEmpty("GATEWAY_KEY_FILE")
+	switch {
+	case keySet && fileSet:
+		return "", errors.New("set GATEWAY_KEY or GATEWAY_KEY_FILE, not both")
+	case fileSet:
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return "", fmt.Errorf("GATEWAY_KEY_FILE: %w", err)
+		}
+		return strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r"), nil
+	default:
+		return key, nil
+	}
+}
 
 // Validate enforces invariants that cannot be expressed in the field types.
 // In particular: the removed AUTH_TOKEN is refused by name, and HTTP
@@ -164,6 +212,9 @@ var ErrLegacyAuthToken = errors.New("AUTH_TOKEN was removed in the multi-session
 func (c *Config) Validate() error {
 	if c.legacyAuthToken {
 		return ErrLegacyAuthToken
+	}
+	if c.legacyAdminToken {
+		return ErrLegacyAdminToken
 	}
 
 	switch c.Transport {
@@ -219,6 +270,10 @@ func (c *Config) Validate() error {
 	if c.MediaMaxUploadBytes < 0 {
 		return fmt.Errorf("MEDIA_MAX_UPLOAD_BYTES must not be negative, got %d", c.MediaMaxUploadBytes)
 	}
+	if c.SessionIdleTTL < 0 || (c.SessionIdleTTL > 0 && c.SessionIdleTTL < MinSessionIdleTTL) {
+		return fmt.Errorf("SESSION_IDLE_TTL must be 0 (never) or at least %s, got %s",
+			MinSessionIdleTTL, c.SessionIdleTTL)
+	}
 
 	if c.Transport == TransportHTTP {
 		return c.validateHTTPAuth()
@@ -246,8 +301,13 @@ func (c *Config) mtlsVarsSet() []string {
 	return set
 }
 
-// validateHTTPAuth rejects the MTLS_* vars, which used to look like
-// stronger auth than a bearer token and were in fact weaker.
+// validateHTTPAuth requires a gateway key and rejects the MTLS_* vars,
+// which used to look like stronger auth than a bearer token and were in
+// fact weaker.
+//
+// There is no anonymous HTTP mode: without GATEWAY_KEY anyone who can reach
+// the port could mint sessions by inventing tokens, so the server refuses
+// to start rather than serve that.
 //
 // The check is fatal: nothing in this binary builds a
 // tls.Config or calls ServeTLS, so setting the trio previously either killed
@@ -261,6 +321,19 @@ func (c *Config) validateHTTPAuth() error {
 			"listener, so these silently served plaintext. Unset them and terminate "+
 			"TLS in a reverse proxy; bearer tokens are the only auth this server enforces",
 			strings.Join(set, ", "))
+	}
+	if c.gatewayKeyErr != nil {
+		return c.gatewayKeyErr
+	}
+	if c.GatewayKey == "" {
+		return errors.New("GATEWAY_KEY is required with TRANSPORT=http: every request except /healthz " +
+			"must send it as X-Gateway-Key. Generate one with `openssl rand -hex 32` and set GATEWAY_KEY " +
+			"(or GATEWAY_KEY_FILE pointing at a file holding it)")
+	}
+	if len(c.GatewayKey) < MinGatewayKeyLen {
+		// Never echo the value.
+		return fmt.Errorf("GATEWAY_KEY must be at least %d characters, got %d; generate one with `openssl rand -hex 32`",
+			MinGatewayKeyLen, len(c.GatewayKey))
 	}
 	return nil
 }

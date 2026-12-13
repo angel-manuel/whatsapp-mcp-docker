@@ -134,6 +134,10 @@ type Tool struct {
 	InputSchema  json.RawMessage
 	OutputSchema json.RawMessage
 	Handler      Handler
+	// Destructive marks a tool that irreversibly deletes state. It is
+	// advertised to clients as the destructiveHint annotation, so they
+	// can ask for confirmation before calling it.
+	Destructive bool
 }
 
 // Registry is the in-memory set of tools known to a Server. Tools are
@@ -193,6 +197,12 @@ func newMCPTool(t Tool) mcpgo.Tool {
 	tool := mcpgo.NewToolWithRawSchema(t.Name, t.Description, input)
 	if len(t.OutputSchema) > 0 {
 		tool.RawOutputSchema = t.OutputSchema
+	}
+	if t.Destructive {
+		yes, no := true, false
+		tool.Annotations.DestructiveHint = &yes
+		tool.Annotations.ReadOnlyHint = &no
+		tool.Annotations.IdempotentHint = &no
 	}
 	return tool
 }
