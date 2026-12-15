@@ -134,8 +134,10 @@ Each session is one linked phone, selected by its bearer token.
 | `POST /mcp` | ok | well-formed, unknown | **creates** an unpaired session, then serves the request; `503 session_limit` if `MAX_SESSIONS` is reached |
 | other `/mcp` methods, `/media`, `/media/<sha256>` | ok | well-formed, unknown | `401 unauthorized` (never creates a session) |
 | `/mcp`, `/media`, `/media/<sha256>` | ok | known | served by that session; `503 session_unavailable` if it failed to open at startup |
-| `GET /sessions`, `DELETE /sessions/{id}` | ok | (ignored) | operator API, below |
-| `/healthz` | (not needed) | (ignored) | `200`, counts only |
+| `GET /sessions`, `DELETE /sessions/{id}` | ok | (ignored) | operator API, below — unless `OPERATOR_KEY` is set |
+| `GET /sessions`, `DELETE /sessions/{id}` with `OPERATOR_KEY` set | ok | must be `OPERATOR_KEY` | operator API; otherwise `401 operator_key` |
+| `/mcp`, `/media`, `/media/<sha256>` with `OPERATOR_KEY` set | ok | `OPERATOR_KEY` | `401 invalid_token`: the operator key is never a session token |
+| `/healthz` | (not needed) | (ignored) | `200`, counts only — with `OPERATOR_KEY` set, counts only for `Authorization: Bearer <OPERATOR_KEY>`, else just `{"status":"ok"}` |
 
 Media routes never create sessions: a brand-new session has no media to
 serve and cannot send any until it is paired, so creating one there would
@@ -150,7 +152,21 @@ Postgres schema — and an id reveals nothing of the stored token hash.
 Sessions created by 0.8's `POST /sessions` keep their hand-picked ids and
 keep working with their tokens.
 
-**Operator API** (behind the gateway key):
+**Operator API** (behind the gateway key, and the operator key if set):
+
+Every tenant request carries the gateway key, so by default any client
+holding it can list and delete *every* tenant's session. On a shared,
+multi-tenant deployment set `OPERATOR_KEY` (≥ 32 characters, different from
+`GATEWAY_KEY`): the two routes below then also need
+`Authorization: Bearer <OPERATOR_KEY>`, else `401 operator_key`. That bearer
+is only compared with the operator key — it is never looked up as a session
+token, and the operator key is refused as one on `/mcp` and `/media`.
+Without `OPERATOR_KEY`, HTTP startup logs a `server.operator_key` warning.
+
+```sh
+curl -H "X-Gateway-Key: $GATEWAY_KEY" -H "Authorization: Bearer $OPERATOR_KEY" \
+  http://localhost:8081/sessions
+```
 
 | Request | Response |
 |---|---|
@@ -223,6 +239,8 @@ Most operators only touch these:
 | `DATA_DIR` | `/data` | The only writable volume. Holds `sessions.db` (session ids → token hashes) and `sessions/<id>/`, one directory per session with its `session.db` (whatsmeow identity), `cache.db` (chat/message cache) and `media/` (attachment blobs). |
 | `GATEWAY_KEY` | — | **Required with `TRANSPORT=http`**; at least 32 characters (`openssl rand -hex 32`). Every request except `/healthz` must send it as `X-Gateway-Key`, or gets `401 gateway_key`. Ignored in stdio mode. |
 | `GATEWAY_KEY_FILE` | *(unset)* | Path of a file holding the gateway key (one trailing newline is stripped), instead of `GATEWAY_KEY`. Setting both is a startup error. |
+| `OPERATOR_KEY` | *(unset)* | Optional, HTTP mode. At least 32 characters and different from `GATEWAY_KEY`. When set, `GET /sessions` and `DELETE /sessions/{id}` also need `Authorization: Bearer <OPERATOR_KEY>` (else `401 operator_key`), and `/healthz` shows session counts only to that bearer. Unset: those routes need only the gateway key, and startup logs a warning. Recommended for any multi-tenant deployment. |
+| `OPERATOR_KEY_FILE` | *(unset)* | Path of a file holding the operator key, instead of `OPERATOR_KEY`. Setting both is a startup error. |
 | `SESSION_IDLE_TTL` | *(unset)* | Go duration (e.g. `720h`), at least `1h`. Sessions idle this long are logged out and deleted; see [Sessions](#sessions) for what "idle" means. Unset/`0` never deletes them. |
 | `MAX_SESSIONS` | `20` | Cap on hosted sessions. Each holds a live WhatsApp socket and its own database handles. A new token beyond it gets `503 session_limit`. |
 | `DATABASE_URL` | *(unset)* | `postgres://…` moves the session registry, every session's WhatsApp identity and its cache into Postgres, one schema per session. Unset keeps everything in SQLite files under `DATA_DIR`. Media stays under `DATA_DIR` either way. See [Postgres](#postgres). |
@@ -242,7 +260,7 @@ Most operators only touch these:
 Full env-var contract: [REQUIREMENTS.md](REQUIREMENTS.md#configuration-environment-variables).
 
 In production, deliver the gateway key as a tmpfs-mounted file named by
-`GATEWAY_KEY_FILE`, not via `-e GATEWAY_KEY` — `-e` exposes the secret to
+`GATEWAY_KEY_FILE` (and the operator key by `OPERATOR_KEY_FILE`), not via `-e GATEWAY_KEY` — `-e` exposes the secret to
 anyone who can read `/proc/<pid>/environ`.
 
 The server speaks plaintext HTTP and authenticates with the gateway key and
@@ -488,7 +506,9 @@ Full pairing contract — events, error codes — is in
   while the server is up, because one phone going offline must not mark a
   container hosting many sessions unhealthy — plus per-status counts and no
   ids: `{"status":"ok","sessions":{"connected":3,"unpaired":1}}`. Use
-  `GET /sessions` for per-session state.
+  `GET /sessions` for per-session state. With `OPERATOR_KEY` set, the counts
+  (how many tenants the gateway hosts) are only shown to
+  `Authorization: Bearer <OPERATOR_KEY>`; anyone else gets `{"status":"ok"}`.
 - **Media is a bounded store, per session.** `$DATA_DIR/sessions/<id>/media`
   holds both attachments fetched by `download_media` and bytes staged via
   `POST /media`, capped by `MEDIA_MAX_BYTES` / `MEDIA_TTL` (and per-request

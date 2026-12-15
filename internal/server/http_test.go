@@ -36,6 +36,13 @@ type testAPI struct {
 
 func newTestAPI(t *testing.T, maxSessions int) *testAPI {
 	t.Helper()
+	return newTestAPIWithOperatorKey(t, maxSessions, "")
+}
+
+// newTestAPIWithOperatorKey is newTestAPI with OPERATOR_KEY set to
+// operatorKey (empty = unset).
+func newTestAPIWithOperatorKey(t *testing.T, maxSessions int, operatorKey string) *testAPI {
+	t.Helper()
 	dataDir := t.TempDir()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -61,7 +68,7 @@ func newTestAPI(t *testing.T, maxSessions int) *testAPI {
 	if err := mgr.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	ts := httptest.NewServer(NewHandler(mgr, testGatewayKey, logger))
+	ts := httptest.NewServer(NewHandler(mgr, testGatewayKey, operatorKey, logger))
 	t.Cleanup(func() {
 		ts.Close()
 		_ = mgr.Close()
@@ -544,5 +551,95 @@ func TestHealthz_CountsWithoutIDs(t *testing.T) {
 	resp, _ = api.request(http.MethodPost, "/healthz", "", "", "", nil)
 	if resp.StatusCode != http.StatusMethodNotAllowed {
 		t.Errorf("POST /healthz: %d, want 405", resp.StatusCode)
+	}
+}
+
+const testOperatorKey = "test-operator-key-fedcba9876543210"
+
+// With OPERATOR_KEY, the operator routes need it as the bearer on top of
+// the gateway key every tenant holds. A tenant's own session token is not
+// accepted in its place, and the bearer there is never read as one.
+func TestOperatorKey_RequiredOnOperatorRoutes(t *testing.T) {
+	t.Parallel()
+	api := newTestAPIWithOperatorKey(t, 5, testOperatorKey)
+	tok := newToken(t)
+	api.client(tok)
+	id := sessions.SessionIDForToken(tok)
+
+	for _, rt := range []struct{ method, path string }{
+		{http.MethodGet, "/sessions"},
+		{http.MethodDelete, "/sessions/" + id},
+	} {
+		for _, bearer := range []string{"", tok, testGatewayKey, testOperatorKey + "x", strings.ToUpper(testOperatorKey)} {
+			resp, raw := api.request(rt.method, rt.path, testGatewayKey, bearer, "", nil)
+			if resp.StatusCode != http.StatusUnauthorized || errorCode(raw) != "operator_key" {
+				t.Errorf("%s %s bearer=%q: %d %s, want 401 operator_key", rt.method, rt.path, bearer, resp.StatusCode, raw)
+			}
+		}
+		// The gateway key is still checked first.
+		resp, raw := api.request(rt.method, rt.path, "", testOperatorKey, "", nil)
+		if resp.StatusCode != http.StatusUnauthorized || errorCode(raw) != "gateway_key" {
+			t.Errorf("%s %s without gateway key: %d %s, want 401 gateway_key", rt.method, rt.path, resp.StatusCode, raw)
+		}
+	}
+
+	// POST /sessions only ever says 410; it needs no operator key.
+	if resp, raw := api.request(http.MethodPost, "/sessions", testGatewayKey, "", "", nil); resp.StatusCode != http.StatusGone {
+		t.Errorf("POST /sessions: %d %s, want 410", resp.StatusCode, raw)
+	}
+
+	resp, raw := api.request(http.MethodGet, "/sessions", testGatewayKey, testOperatorKey, "", nil)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), id) {
+		t.Fatalf("GET /sessions with operator key: %d %s, want 200 listing %s", resp.StatusCode, raw, id)
+	}
+	if strings.Count(string(raw), `"id"`) != 1 {
+		t.Errorf("the operator bearer created a session: %s", raw)
+	}
+	resp, raw = api.request(http.MethodDelete, "/sessions/"+id, testGatewayKey, testOperatorKey, "", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE with operator key: %d %s, want 200", resp.StatusCode, raw)
+	}
+}
+
+// The operator key can never become a tenant session token.
+func TestOperatorKey_IsNotASessionToken(t *testing.T) {
+	t.Parallel()
+	api := newTestAPIWithOperatorKey(t, 5, testOperatorKey)
+	for _, path := range []string{"/mcp", "/media"} {
+		resp, raw := api.request(http.MethodPost, path, testGatewayKey, testOperatorKey, "application/json", strings.NewReader(mcpInit))
+		if resp.StatusCode != http.StatusUnauthorized || errorCode(raw) != "invalid_token" {
+			t.Errorf("POST %s with the operator key: %d %s, want 401 invalid_token", path, resp.StatusCode, raw)
+		}
+	}
+	_, raw := api.request(http.MethodGet, "/sessions", testGatewayKey, testOperatorKey, "", nil)
+	if strings.Contains(string(raw), `"id"`) {
+		t.Errorf("a session was created: %s", raw)
+	}
+}
+
+// With OPERATOR_KEY, anonymous /healthz no longer says how many tenants
+// the gateway hosts; a request bearing the operator key still sees counts.
+func TestOperatorKey_HidesHealthzCounts(t *testing.T) {
+	t.Parallel()
+	api := newTestAPIWithOperatorKey(t, 5, testOperatorKey)
+	api.client(newToken(t))
+
+	for _, bearer := range []string{"", "wrong", testGatewayKey} {
+		resp, raw := api.request(http.MethodGet, "/healthz", "", bearer, "", nil)
+		if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(raw)) != `{"status":"ok"}` {
+			t.Errorf("/healthz bearer=%q: %d %s, want 200 {\"status\":\"ok\"}", bearer, resp.StatusCode, raw)
+		}
+	}
+
+	resp, raw := api.request(http.MethodGet, "/healthz", "", testOperatorKey, "", nil)
+	var body struct {
+		Status   string         `json:"status"`
+		Sessions map[string]int `json:"sessions"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatalf("decode %s: %v", raw, err)
+	}
+	if resp.StatusCode != http.StatusOK || body.Status != "ok" || body.Sessions["unpaired"] != 1 {
+		t.Errorf("/healthz with operator key: %d %s, want counts", resp.StatusCode, raw)
 	}
 }

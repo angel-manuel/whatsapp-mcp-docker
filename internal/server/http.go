@@ -28,18 +28,24 @@ const GatewayKeyHeader = "X-Gateway-Key"
 //     create sessions: a brand-new session has no media to serve and
 //     cannot send any, so creating one there would only burn MAX_SESSIONS.
 //   - GET /sessions, DELETE /sessions/{id}: operator listing and removal.
+//     With an operatorKey they also need "Authorization: Bearer
+//     <operatorKey>"; that bearer is never read as a session token.
 //     POST /sessions is gone (410): sessions are implicit.
-//   - /healthz: unauthenticated liveness, with per-status session counts
-//     and never an id.
-func NewHandler(mgr *sessions.Manager, gatewayKey string, log *slog.Logger) http.Handler {
-	h := &handler{mgr: mgr, log: log}
+//   - /healthz: unauthenticated liveness, never an id. Per-status session
+//     counts are included without an operatorKey, and with one only for a
+//     request bearing it.
+func NewHandler(mgr *sessions.Manager, gatewayKey, operatorKey string, log *slog.Logger) http.Handler {
+	h := &handler{mgr: mgr, log: log, operatorKey: operatorKey}
+	if operatorKey != "" {
+		h.operatorKeySum = sha256.Sum256([]byte(operatorKey))
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/mcp", h.routeToSession)
 	mux.HandleFunc("/media", h.routeToSession)
 	mux.HandleFunc("/media/", h.routeToSession)
-	mux.HandleFunc("GET /sessions", h.listSessions)
+	mux.HandleFunc("GET /sessions", h.requireOperatorKey(h.listSessions))
 	mux.HandleFunc("POST /sessions", h.createSessionGone)
-	mux.HandleFunc("DELETE /sessions/{id}", h.deleteSession)
+	mux.HandleFunc("DELETE /sessions/{id}", h.requireOperatorKey(h.deleteSession))
 
 	gated := requireGatewayKey(gatewayKey, mux)
 	root := http.NewServeMux()
@@ -51,6 +57,37 @@ func NewHandler(mgr *sessions.Manager, gatewayKey string, log *slog.Logger) http
 type handler struct {
 	mgr *sessions.Manager
 	log *slog.Logger
+	// operatorKey is OPERATOR_KEY; empty leaves the operator routes behind
+	// the gateway key alone. operatorKeySum is its SHA-256.
+	operatorKey    string
+	operatorKeySum [sha256.Size]byte
+}
+
+// isOperator reports whether r bears the operator key as its bearer token,
+// compared like the gateway key: SHA-256 digests, constant time.
+func (h *handler) isOperator(r *http.Request) bool {
+	if h.operatorKey == "" {
+		return false
+	}
+	token, ok := bearer(r)
+	if !ok {
+		return false
+	}
+	got := sha256.Sum256([]byte(token))
+	return subtle.ConstantTimeCompare(got[:], h.operatorKeySum[:]) == 1
+}
+
+// requireOperatorKey answers 401 operator_key unless the request bears the
+// operator key. Without an operator key configured it lets everything
+// through: the gateway key, checked earlier, is then the only guard.
+func (h *handler) requireOperatorKey(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if h.operatorKey != "" && !h.isOperator(r) {
+			unauthorized(w, "operator_key", "this operator route needs Authorization: Bearer <OPERATOR_KEY>")
+			return
+		}
+		next(w, r)
+	}
 }
 
 // requireGatewayKey answers 401 unless the request carries the gateway
@@ -90,6 +127,12 @@ func (h *handler) routeToSession(w http.ResponseWriter, r *http.Request) {
 	token, ok := bearer(r)
 	if !ok {
 		unauthorized(w, "unauthorized", "missing bearer token")
+		return
+	}
+	if h.isOperator(r) {
+		// Never let the operator credential double as a tenant's session
+		// token: that would mint a session keyed by it.
+		unauthorized(w, "invalid_token", "the operator key is not a session token")
 		return
 	}
 	create := r.Method == http.MethodPost && r.URL.Path == "/mcp"
@@ -156,10 +199,16 @@ func (h *handler) internalError(w http.ResponseWriter, event string, err error) 
 // healthz reports process liveness. It is 200 whenever the server is up:
 // with many sessions, one phone going offline must not mark the whole
 // container unhealthy. Per-status counts are included for monitoring; ids
-// are not, because this is the one route outside the gateway key.
+// are not, because this is the one route outside the gateway key. With an
+// operator key the counts — how many tenants this gateway hosts — are
+// only shown to a request bearing it.
 func (h *handler) healthz(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if h.operatorKey != "" && !h.isOperator(r) {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 		return
 	}
 	counts := map[sessions.Status]int{}

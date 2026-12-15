@@ -264,13 +264,20 @@ func (s *Server) runHTTP(ctx context.Context) error {
 		<-sweepDone
 	}()
 
+	if s.cfg.OperatorKey == "" {
+		applog.WithEvent(s.log, "server.operator_key").Warn(
+			"OPERATOR_KEY is not set: GET /sessions and DELETE /sessions/{id} are protected only by " +
+				"GATEWAY_KEY, which every tenant request carries, so any client holding it can list and delete " +
+				"every session. Set OPERATOR_KEY to require a separate operator credential")
+	}
+
 	addr := net.JoinHostPort(s.cfg.BindAddr, strconv.Itoa(s.cfg.Port))
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", addr, err)
 	}
 	httpSrv := &http.Server{
-		Handler:           NewHandler(mgr, s.cfg.GatewayKey, s.log),
+		Handler:           NewHandler(mgr, s.cfg.GatewayKey, s.cfg.OperatorKey, s.log),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	applog.WithEvent(s.log, "mcp.start").Info("http server starting",
