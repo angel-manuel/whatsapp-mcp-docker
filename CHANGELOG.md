@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.9.0](https://github.com/angel-manuel/whatsapp-mcp-docker/compare/v0.8.0...v0.9.0) (2026-12-15)
+
+
+### ⚠ BREAKING CHANGES
+
+* ADMIN_TOKEN is removed (setting it is a fatal startup error) and GATEWAY_KEY is required in HTTP mode; every client must send X-Gateway-Key. POST /sessions is gone (410): sessions are created by the first POST /mcp with a new token. MAX_SESSIONS overflow is now 503 instead of 409. Existing 0.8 sessions and tokens keep working. See "Upgrading from 0.8" in README.md.
+
+### Features
+
+* implicit sessions behind a mandatory gateway key ([7b57f68](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/7b57f681fd5b20f239a0b68a41c6555a53e2b4e5))
+
+
+### Bug Fixes
+
+* **deps:** bump github.com/mark3labs/mcp-go ([dca4097](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/dca4097a85de90b1fc4af32455ddec38a1833350))
+* **deps:** bump github.com/mark3labs/mcp-go from 1.7.0 to 1.8.0 in the go-dependencies group ([80581d2](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/80581d2f8c4ca9abda28534ac81c7d71e71c602f))
+* **deps:** bump the base-images group with 2 updates ([74e2b4c](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/74e2b4c6c3cafed266e4cd7a306e2ac4f8329268))
+* **deps:** bump the base-images group with 2 updates ([1c16fcc](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/1c16fcc32ecbcbcdca33cacbdccd23e127096226))
+* **deps:** bump the crypto group across 1 directory with 3 updates ([78837cc](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/78837ccca6a295ee6257ba2f1c5555acb3200887))
+* **deps:** bump the crypto group across 1 directory with 3 updates ([e39db18](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/e39db18bf929b3c45dbb4e6d6107835e0be3deb4))
+* **deps:** bump the go-dependencies group across 1 directory with 4 updates ([8f7d2d2](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/8f7d2d2b3bb03c437df0951b8889d081eb4d14f3))
+* **deps:** bump the go-dependencies group across 1 directory with 4 updates ([0d2dc5a](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/0d2dc5a6c06c04c00e0fb7ee82908ec9fd6852dc))
+* **deps:** Go 1.27.5 and x/net 0.64.0 for govulncheck ([3f47e56](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/3f47e564d942d4f2967790b391b8f8788169d394))
+* **deps:** Go 1.27.5 and x/net 0.64.0 for govulncheck ([2a7d5c0](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/2a7d5c0715df67310246a9a8b95f4054a663dd1e))
+
 ## [0.8.0](https://github.com/angel-manuel/whatsapp-mcp-docker/compare/v0.7.4...v0.8.0) (2026-11-09)
 
 
