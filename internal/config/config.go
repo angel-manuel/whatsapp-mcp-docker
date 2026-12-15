@@ -46,6 +46,13 @@ type Config struct {
 	// schema per session. Media still lives under DataDir. Empty keeps
 	// everything in SQLite files under DataDir.
 	DatabaseURL string
+	// LockWait, when positive, makes startup retry the data-dir flock and
+	// the Postgres advisory lock for up to this long instead of exiting as
+	// soon as another process holds one. In HTTP mode the listener comes up
+	// first, so a platform that rolls deploys (start new, then stop old)
+	// sees a healthy instance while the old one shuts down. Zero keeps the
+	// fail-fast behaviour.
+	LockWait time.Duration
 	// StdioSession names the single session served in stdio mode, which has
 	// no HTTP admin API to create one. It is created on first start.
 	StdioSession string
@@ -163,6 +170,9 @@ func Load() (*Config, error) {
 	if cfg.SessionIdleTTL, err = getEnvDuration("SESSION_IDLE_TTL", 0); err != nil {
 		return nil, err
 	}
+	if cfg.LockWait, err = getEnvDuration("LOCK_WAIT", 0); err != nil {
+		return nil, err
+	}
 
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -273,6 +283,10 @@ func (c *Config) Validate() error {
 	if c.SessionIdleTTL < 0 || (c.SessionIdleTTL > 0 && c.SessionIdleTTL < MinSessionIdleTTL) {
 		return fmt.Errorf("SESSION_IDLE_TTL must be 0 (never) or at least %s, got %s",
 			MinSessionIdleTTL, c.SessionIdleTTL)
+	}
+
+	if c.LockWait < 0 {
+		return fmt.Errorf("LOCK_WAIT must not be negative, got %s", c.LockWait)
 	}
 
 	if c.Transport == TransportHTTP {
