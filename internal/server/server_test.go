@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -228,4 +229,64 @@ func TestRun_WarnsAboutLegacyLayout(t *testing.T) {
 	if out := buf.String(); !strings.Contains(out, "server.legacy_layout") || !strings.Contains(out, "Upgrading from 0.7") {
 		t.Fatalf("no migration warning in log:\n%s", out)
 	}
+}
+
+// Without OPERATOR_KEY, HTTP startup warns that the operator routes are
+// guarded only by the gateway key every tenant holds; with it, it does not.
+func TestRun_HTTPWarnsWithoutOperatorKey(t *testing.T) {
+	for _, operatorKey := range []string{"", testOperatorKey} {
+		var buf syncBuffer
+		port := pickPort(t)
+		srv := New(&config.Config{
+			Transport:   config.TransportHTTP,
+			BindAddr:    "127.0.0.1",
+			Port:        port,
+			DataDir:     t.TempDir(),
+			MaxSessions: 1,
+			GatewayKey:  testGatewayKey,
+			OperatorKey: operatorKey,
+		}, slog.New(slog.NewTextHandler(&buf, nil)))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- srv.Run(ctx) }()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/healthz", port))
+			if err == nil {
+				_ = resp.Body.Close()
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("server never came up: %v", err)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		warned := strings.Contains(buf.String(), "event_type=server.operator_key")
+		if warned != (operatorKey == "") {
+			t.Errorf("OPERATOR_KEY=%q: warned=%v\n%s", operatorKey, warned, buf.String())
+		}
+	}
+}
+
+// syncBuffer is a bytes.Buffer safe for a logger writing from goroutines.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }

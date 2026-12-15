@@ -68,7 +68,10 @@ docker run -d \
 Any 32–512 random-looking characters of `A-Z a-z 0-9 - . _ ~` work. The
 server stores only its hash. `GET /sessions` lists sessions and their
 status; `DELETE /sessions/{id}` unlinks and wipes one, as does the
-`session_close` tool from inside a session.
+`session_close` tool from inside a session. On a shared deployment set
+`OPERATOR_KEY` so those operator routes also need
+`Authorization: Bearer <OPERATOR_KEY>` — otherwise every tenant holding the
+gateway key can use them.
 
 ### 3. Configure the MCP in Claude Code
 
@@ -113,6 +116,7 @@ variables in the shell that launches Claude Code.
 | `DATA_DIR` | `/data` | Persistent state: `sessions.db` (ids → token hashes) and `sessions/<id>/` (`session.db`, `cache.db`, `media/`). |
 | `GATEWAY_KEY` | — | **Required in http mode**, ≥ 32 characters. Every request but `/healthz` must send it as `X-Gateway-Key`. |
 | `GATEWAY_KEY_FILE` | *(unset)* | File holding the gateway key, instead of `GATEWAY_KEY`. |
+| `OPERATOR_KEY` / `OPERATOR_KEY_FILE` | *(unset)* | Optional, ≥ 32 characters, ≠ `GATEWAY_KEY`. When set, `GET /sessions` and `DELETE /sessions/{id}` also need `Authorization: Bearer <OPERATOR_KEY>`, and `/healthz` session counts are shown only to it. |
 | `SESSION_IDLE_TTL` | *(unset)* | Go duration ≥ `1h` (e.g. `720h`): idle sessions are logged out and deleted. Unpaired sessions count as idle from creation. Unset = never. |
 | `MAX_SESSIONS` | `20` | Cap on hosted sessions; a new token beyond it gets `503`. |
 | `STDIO_SESSION` | `default` | The one session served in stdio mode. |

@@ -18,7 +18,7 @@ var allVars = []string{
 	"MTLS_CA_FILE", "MTLS_CERT_FILE", "MTLS_KEY_FILE",
 	"WHATSAPP_DEVICE_NAME", "FFMPEG_PATH", "ENABLE_PPROF",
 	"MEDIA_MAX_BYTES", "MEDIA_TTL", "MEDIA_SWEEP_INTERVAL",
-	"MEDIA_MAX_UPLOAD_BYTES",
+	"MEDIA_MAX_UPLOAD_BYTES", "OPERATOR_KEY", "OPERATOR_KEY_FILE",
 }
 
 func clearEnv(t *testing.T) {
@@ -150,6 +150,67 @@ func TestLoad_GatewayKeyFile(t *testing.T) {
 	t.Setenv("GATEWAY_KEY_FILE", filepath.Join(t.TempDir(), "missing"))
 	if _, err := Load(); err == nil {
 		t.Error("missing GATEWAY_KEY_FILE: want error")
+	}
+}
+
+const testOperatorKey = "fedcba9876543210fedcba9876543210"
+
+func TestLoad_OperatorKey(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("TRANSPORT", "http")
+	t.Setenv("GATEWAY_KEY", testGatewayKey)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load without OPERATOR_KEY: %v; it is optional", err)
+	}
+	if cfg.OperatorKey != "" {
+		t.Errorf("OperatorKey = %q, want empty", cfg.OperatorKey)
+	}
+
+	t.Setenv("OPERATOR_KEY", testOperatorKey)
+	if cfg, err = Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.OperatorKey != testOperatorKey {
+		t.Errorf("OperatorKey = %q", cfg.OperatorKey)
+	}
+
+	path := filepath.Join(t.TempDir(), "operator_key")
+	if err := os.WriteFile(path, []byte(testOperatorKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPERATOR_KEY_FILE", path)
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "not both") {
+		t.Errorf("OPERATOR_KEY and OPERATOR_KEY_FILE: err = %v, want 'not both'", err)
+	}
+	t.Setenv("OPERATOR_KEY", "")
+	if cfg, err = Load(); err != nil {
+		t.Fatalf("Load with OPERATOR_KEY_FILE: %v", err)
+	}
+	if cfg.OperatorKey != testOperatorKey {
+		t.Errorf("OperatorKey from file = %q", cfg.OperatorKey)
+	}
+}
+
+func TestLoad_OperatorKeyRejectsShortOrGatewayKey(t *testing.T) {
+	for name, tc := range map[string]struct{ key, want string }{
+		"short":       {"short-operator-key", "at least"},
+		"gateway key": {testGatewayKey, "differ"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clearEnv(t)
+			t.Setenv("TRANSPORT", "http")
+			t.Setenv("GATEWAY_KEY", testGatewayKey)
+			t.Setenv("OPERATOR_KEY", tc.key)
+			_, err := Load()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+			if strings.Contains(err.Error(), tc.key) {
+				t.Errorf("error echoes the key: %v", err)
+			}
+		})
 	}
 }
 

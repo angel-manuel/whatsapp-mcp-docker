@@ -35,6 +35,13 @@ type Config struct {
 	// /healthz must present in X-Gateway-Key. Mandatory in HTTP mode;
 	// ignored in stdio mode. Read from GATEWAY_KEY or GATEWAY_KEY_FILE.
 	GatewayKey string
+	// OperatorKey, when set, is additionally required — as
+	// "Authorization: Bearer <key>" — on the operator routes GET /sessions
+	// and DELETE /sessions/{id}, which otherwise only need the gateway key
+	// every tenant request carries. It also hides /healthz's session counts
+	// from anyone without it. Optional; HTTP mode only. Read from
+	// OPERATOR_KEY or OPERATOR_KEY_FILE.
+	OperatorKey string
 	// MaxSessions caps how many WhatsApp sessions this process hosts. Each
 	// one holds a live websocket and its own database handles.
 	MaxSessions int
@@ -56,7 +63,9 @@ type Config struct {
 	legacyAdminToken bool
 	// gatewayKeyErr is a GATEWAY_KEY / GATEWAY_KEY_FILE problem found while
 	// loading, reported by Validate only in HTTP mode.
-	gatewayKeyErr  error
+	gatewayKeyErr error
+	// operatorKeyErr is the same for OPERATOR_KEY / OPERATOR_KEY_FILE.
+	operatorKeyErr error
 	MTLSCAFile     string
 	MTLSCertFile   string
 	MTLSKeyFile    string
@@ -98,6 +107,9 @@ const DefaultMaxSessions = 20
 // e.g. `openssl rand -hex 32` (64) comfortably clears it.
 const MinGatewayKeyLen = 32
 
+// MinOperatorKeyLen is the shortest OPERATOR_KEY accepted.
+const MinOperatorKeyLen = 32
+
 // MinSessionIdleTTL is the shortest non-zero SESSION_IDLE_TTL accepted.
 // Below it the sweeper would race ordinary pauses in use.
 const MinSessionIdleTTL = time.Hour
@@ -136,7 +148,8 @@ func Load() (*Config, error) {
 
 	_, cfg.legacyAuthToken = lookupNonEmpty("AUTH_TOKEN")
 	_, cfg.legacyAdminToken = lookupNonEmpty("ADMIN_TOKEN")
-	cfg.GatewayKey, cfg.gatewayKeyErr = loadGatewayKey()
+	cfg.GatewayKey, cfg.gatewayKeyErr = loadSecret("GATEWAY_KEY")
+	cfg.OperatorKey, cfg.operatorKeyErr = loadSecret("OPERATOR_KEY")
 
 	var err error
 	if cfg.Port, err = getEnvInt("PORT", 8081); err != nil {
@@ -185,19 +198,19 @@ var ErrLegacyAdminToken = errors.New("ADMIN_TOKEN was removed in 0.9: GATEWAY_KE
 	"now guards every HTTP route, /sessions included. Unset ADMIN_TOKEN and set GATEWAY_KEY; " +
 	"see \"Upgrading from 0.8\" in README.md")
 
-// loadGatewayKey reads GATEWAY_KEY or GATEWAY_KEY_FILE (one trailing
-// newline stripped). Setting both is an error: which one wins would be a
-// guess.
-func loadGatewayKey() (string, error) {
-	key, keySet := lookupNonEmpty("GATEWAY_KEY")
-	path, fileSet := lookupNonEmpty("GATEWAY_KEY_FILE")
+// loadSecret reads name or name_FILE (one trailing newline stripped), e.g.
+// GATEWAY_KEY or GATEWAY_KEY_FILE. Setting both is an error: which one
+// wins would be a guess.
+func loadSecret(name string) (string, error) {
+	key, keySet := lookupNonEmpty(name)
+	path, fileSet := lookupNonEmpty(name + "_FILE")
 	switch {
 	case keySet && fileSet:
-		return "", errors.New("set GATEWAY_KEY or GATEWAY_KEY_FILE, not both")
+		return "", fmt.Errorf("set %s or %s_FILE, not both", name, name)
 	case fileSet:
 		raw, err := os.ReadFile(path)
 		if err != nil {
-			return "", fmt.Errorf("GATEWAY_KEY_FILE: %w", err)
+			return "", fmt.Errorf("%s_FILE: %w", name, err)
 		}
 		return strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r"), nil
 	default:
@@ -334,6 +347,27 @@ func (c *Config) validateHTTPAuth() error {
 		// Never echo the value.
 		return fmt.Errorf("GATEWAY_KEY must be at least %d characters, got %d; generate one with `openssl rand -hex 32`",
 			MinGatewayKeyLen, len(c.GatewayKey))
+	}
+	return c.validateOperatorKey()
+}
+
+// validateOperatorKey checks the optional OPERATOR_KEY. It must not equal
+// the gateway key: the point of it is a credential tenants do not hold.
+func (c *Config) validateOperatorKey() error {
+	if c.operatorKeyErr != nil {
+		return c.operatorKeyErr
+	}
+	if c.OperatorKey == "" {
+		return nil
+	}
+	if len(c.OperatorKey) < MinOperatorKeyLen {
+		// Never echo the value.
+		return fmt.Errorf("OPERATOR_KEY must be at least %d characters, got %d; generate one with `openssl rand -hex 32`",
+			MinOperatorKeyLen, len(c.OperatorKey))
+	}
+	if c.OperatorKey == c.GatewayKey {
+		return errors.New("OPERATOR_KEY must differ from GATEWAY_KEY: every tenant request carries the gateway key, " +
+			"so reusing it would protect the operator routes with nothing")
 	}
 	return nil
 }
