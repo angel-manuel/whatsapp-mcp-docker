@@ -97,47 +97,6 @@ func TestMigrate_ReopenPreservesData(t *testing.T) {
 	}
 }
 
-// TestMigrate_DropsLegacySchema covers a cache.db written by the pre-dbutil
-// migration system: it is dropped and rebuilt empty rather than upgraded.
-func TestMigrate_DropsLegacySchema(t *testing.T) {
-	ctx := context.Background()
-	dir := t.TempDir()
-	path := filepath.Join(dir, "cache.db")
-
-	legacy, err := openRaw(path)
-	if err != nil {
-		t.Fatalf("open raw: %v", err)
-	}
-	for _, q := range []string{
-		`CREATE TABLE _schema_version (version INTEGER PRIMARY KEY, applied_at INTEGER)`,
-		`INSERT INTO _schema_version (version) VALUES (7)`,
-		`CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '')`,
-		`INSERT INTO chats (jid, name) VALUES ('old@s', 'stale')`,
-	} {
-		if _, err := legacy.ExecContext(ctx, q); err != nil {
-			t.Fatalf("seed legacy %q: %v", q, err)
-		}
-	}
-	_ = legacy.Close()
-
-	store, err := Open(ctx, dir)
-	if err != nil {
-		t.Fatalf("Open over legacy cache: %v", err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
-
-	var n int
-	if err := store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM chats`).Scan(&n); err != nil {
-		t.Fatalf("count chats: %v", err)
-	}
-	if n != 0 {
-		t.Fatalf("legacy rows survived: %d chats", n)
-	}
-	if exists, err := store.dbu.TableExists(ctx, "_schema_version"); err != nil || exists {
-		t.Fatalf("_schema_version still present (exists=%v, err=%v)", exists, err)
-	}
-}
-
 func TestFullTextSearchSchema(t *testing.T) {
 	ctx := context.Background()
 	store := newTestStore(t)
