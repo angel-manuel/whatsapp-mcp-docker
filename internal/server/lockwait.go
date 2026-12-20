@@ -75,12 +75,12 @@ type startupGate struct {
 	waiting http.Handler
 }
 
-func newStartupGate(gatewayKey, operatorKey string) *startupGate {
+func newStartupGate(guard func(http.Handler) http.Handler, operatorKey string) *startupGate {
 	g := &startupGate{}
 	g.setState(stateWaitingForLock)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", g.healthz)
-	mux.Handle("/", requireGatewayKey(gatewayKey, http.HandlerFunc(g.unavailable)))
+	mux.Handle("/", guard(http.HandlerFunc(g.unavailable)))
 	if op := newSecret(operatorKey); op.set {
 		operatorRoutes(mux, op, g.unavailable, g.unavailable)
 	}

@@ -68,7 +68,7 @@ func NewHandler(mgr *sessions.Manager, gatewayKey, operatorKey string, log *slog
 
 	root := http.NewServeMux()
 	root.HandleFunc("/healthz", h.healthz)
-	root.Handle("/", requireGatewayKey(gatewayKey, tenant))
+	root.Handle("/", gatewayKeyGuard(gatewayKey)(tenant))
 	if h.operatorKey.set {
 		operatorRoutes(root, h.operatorKey, h.listSessions, h.deleteSession)
 	}
@@ -100,17 +100,49 @@ func requireOperatorKey(key secret, next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// requireGatewayKey answers 401 unless the request carries the gateway key.
-func requireGatewayKey(key string, next http.Handler) http.Handler {
+// gatewayKeyGuard answers 401 unless the request carries the gateway key.
+func gatewayKeyGuard(key string) func(http.Handler) http.Handler {
 	want := newSecret(key)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !want.matches(r.Header.Get(GatewayKeyHeader)) {
-			writeError(w, http.StatusUnauthorized, "gateway_key",
-				"missing or wrong "+GatewayKeyHeader+" header")
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !want.matches(r.Header.Get(GatewayKeyHeader)) {
+				writeError(w, http.StatusUnauthorized, "gateway_key",
+					"missing or wrong "+GatewayKeyHeader+" header")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// authTokenGuard answers 401 unless the request bears AUTH_TOKEN. It is the
+// only check in personal mode: there is no other token to tell apart.
+func authTokenGuard(token string) func(http.Handler) http.Handler {
+	want := newSecret(token)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !want.matchesBearer(r) {
+				unauthorized(w, "unauthorized", "missing or wrong bearer token")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// NewPersonalHandler serves one session to requests bearing authToken, with
+// /healthz open as a liveness probe. There is no gateway key, no operator
+// API, and no way to create another session.
+func NewPersonalHandler(session http.Handler, authToken string) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", session)
+	mux.Handle("/media", session)
+	mux.Handle("/media/", session)
+
+	root := http.NewServeMux()
+	root.HandleFunc("/healthz", (&handler{}).healthz)
+	root.Handle("/", authTokenGuard(authToken)(mux))
+	return root
 }
 
 // bearer extracts the token from an "Authorization: Bearer <token>" header.

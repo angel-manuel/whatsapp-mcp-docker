@@ -98,8 +98,8 @@ variables in the shell that launches Claude Code.
 > `GATEWAY_KEY` and send it as `X-Gateway-Key`. Existing sessions and tokens
 > keep working. See "Upgrading from 0.8" in the GitHub README.
 >
-> **Upgrading from 0.7?** `AUTH_TOKEN` is gone and the `/data` layout
-> moved; see "Upgrading from 0.7" in the GitHub README. No re-pairing needed.
+> **Upgrading from 0.7 or earlier?** Keep `AUTH_TOKEN` and the `/data`
+> volume and swap the image. No re-pairing needed. Back up the volume first.
 
 > **Claude Desktop** only speaks **stdio** MCP, not HTTP. Run the
 > container with `-e TRANSPORT=stdio` and wrap it with a stdio bridge,
@@ -112,7 +112,8 @@ variables in the shell that launches Claude Code.
 | `TRANSPORT` | `http` | `http` (many sessions behind `GATEWAY_KEY`) or `stdio` (one session, `STDIO_SESSION`, no keys). |
 | `PORT` | `8081` | Serves `/mcp`, the media byte routes (`POST /media`, `GET /media/<sha256>`), `/sessions` and `/healthz`. |
 | `DATA_DIR` | `/data` | Persistent state: `sessions.db` (ids → token hashes) and `sessions/<id>/` (`session.db`, `cache.db`, `media/`). |
-| `GATEWAY_KEY` | — | **Required in http mode**, ≥ 32 characters. Every request but `/healthz` and the operator API must send it as `X-Gateway-Key`. |
+| `AUTH_TOKEN` / `AUTH_TOKEN_FILE` | *(unset)* | Personal mode: one phone, with this bearer token as the only credential. Use instead of `GATEWAY_KEY`. |
+| `GATEWAY_KEY` | — | **Required in http mode** unless `AUTH_TOKEN` is set, ≥ 32 characters. Every request but `/healthz` and the operator API must send it as `X-Gateway-Key`. |
 | `GATEWAY_KEY_FILE` | *(unset)* | File holding the gateway key, instead of `GATEWAY_KEY`. |
 | `OPERATOR_KEY` / `OPERATOR_KEY_FILE` | *(unset)* | Optional, ≥ 32 characters, ≠ `GATEWAY_KEY`. Turns on `GET /sessions` and `DELETE /sessions/{id}`, which need only `Authorization: Bearer <OPERATOR_KEY>`, and shows `/healthz` session counts to it. Unset: neither exists. |
 | `SESSION_IDLE_TTL` | *(unset)* | Go duration ≥ `1h` (e.g. `720h`): idle sessions are logged out and deleted. Unpaired sessions count as idle from creation. Unset = never. |

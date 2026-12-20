@@ -132,7 +132,7 @@ func getJSON(t *testing.T, method, url, gatewayKey string) (*http.Response, map[
 // only after the gateway key check, as always.
 func TestStartupGate_HealthzUpOtherRoutes503(t *testing.T) {
 	t.Parallel()
-	gate := newStartupGate(testGatewayKey, testOperatorKey)
+	gate := newStartupGate(gatewayKeyGuard(testGatewayKey), testOperatorKey)
 	ts := httptest.NewServer(gate)
 	defer ts.Close()
 

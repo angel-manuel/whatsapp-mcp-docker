@@ -12,7 +12,7 @@ import (
 // setting only what it wants, so tests do not leak values across cases.
 var allVars = []string{
 	"TRANSPORT", "BIND_ADDR", "PORT", "DATA_DIR",
-	"LOG_LEVEL", "LOG_FORMAT", "AUTH_TOKEN", "ADMIN_TOKEN",
+	"LOG_LEVEL", "LOG_FORMAT", "AUTH_TOKEN", "AUTH_TOKEN_FILE", "ADMIN_TOKEN",
 	"GATEWAY_KEY", "GATEWAY_KEY_FILE", "SESSION_IDLE_TTL",
 	"MAX_SESSIONS", "STDIO_SESSION", "DATABASE_URL",
 	"MTLS_CA_FILE", "MTLS_CERT_FILE", "MTLS_KEY_FILE",
@@ -303,24 +303,41 @@ func TestLoad_LegacyAdminTokenFatal(t *testing.T) {
 	}
 }
 
-// TestLoad_LegacyAuthTokenFatal pins the breaking change: a 0.7 deployment
-// that still sets AUTH_TOKEN must fail loudly and point at the migration,
-// not boot with a token that no longer protects anything.
-func TestLoad_LegacyAuthTokenFatal(t *testing.T) {
-	for _, transport := range []string{"http", "stdio"} {
-		t.Run(transport, func(t *testing.T) {
-			clearEnv(t)
-			t.Setenv("TRANSPORT", transport)
-			t.Setenv("AUTH_TOKEN", "secret")
+// A 0.7 deployment sets only AUTH_TOKEN, of any length, and must still boot.
+func TestLoad_AuthTokenSelectsPersonalMode(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("AUTH_TOKEN", "secret")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.Personal() || cfg.AuthToken != "secret" {
+		t.Errorf("Personal() = %v, AuthToken = %q", cfg.Personal(), cfg.AuthToken)
+	}
 
+	clearEnv(t)
+	path := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(path, []byte("from-file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AUTH_TOKEN_FILE", path)
+	if cfg, err = Load(); err != nil || cfg.AuthToken != "from-file" {
+		t.Errorf("AUTH_TOKEN_FILE: cfg = %+v, err = %v", cfg, err)
+	}
+}
+
+func TestLoad_AuthTokenExcludesHostingKeys(t *testing.T) {
+	for _, other := range []string{"GATEWAY_KEY", "OPERATOR_KEY"} {
+		t.Run(other, func(t *testing.T) {
+			clearEnv(t)
+			t.Setenv("AUTH_TOKEN", "personal-token")
+			t.Setenv(other, strings.Repeat("k", MinGatewayKeyLen))
 			_, err := Load()
-			if err == nil {
-				t.Fatal("Load: want error, got nil")
+			if err == nil || !strings.Contains(err.Error(), other) {
+				t.Fatalf("err = %v, want a refusal naming %s", err, other)
 			}
-			for _, want := range []string{"AUTH_TOKEN", "GATEWAY_KEY", "README"} {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("error %q should mention %q", err, want)
-				}
+			if strings.Contains(err.Error(), "personal-token") {
+				t.Errorf("error echoes the token: %v", err)
 			}
 		})
 	}

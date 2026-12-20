@@ -44,7 +44,8 @@ One container hosts **many WhatsApp sessions** — one per linked phone. Each
 session has its own whatsmeow identity, chat cache and media store, and is
 selected by its own bearer token; a token only ever reaches its own session.
 
-Every request carries two credentials:
+Just you and one phone? [Personal mode](#personal-mode) needs a single
+token. Otherwise every request carries two credentials:
 
 - `X-Gateway-Key: <GATEWAY_KEY>` — one per deployment, mandatory in HTTP
   mode. It is what lets a request in at all.
@@ -72,8 +73,8 @@ docker run -d \
 
 `8081` carries everything: the MCP transport at `/mcp`, the media byte
 routes at `/media`, `/healthz` and the optional [operator API](#operator-api). There is no
-second port. Without `GATEWAY_KEY` (at least 32 characters) the server
-refuses to start.
+second port. Without `GATEWAY_KEY` (at least 32 characters) or
+`AUTH_TOKEN` the server refuses to start.
 
 ### 2. Mint a session token
 
@@ -151,6 +152,28 @@ to the same id — and so to the same `/data/sessions/<id>/` directory and
 Postgres schema — and an id reveals nothing of the stored token hash.
 Sessions created by 0.8's `POST /sessions` keep their hand-picked ids and
 keep working with their tokens.
+
+### Personal mode
+
+For one person and one phone, set `AUTH_TOKEN` instead of `GATEWAY_KEY`. It
+is the only credential, sent as an ordinary bearer token:
+
+```bash
+docker run -d --name whatsapp-mcp --restart unless-stopped \
+  -p 8081:8081 -v whatsapp-mcp-data:/data \
+  -e AUTH_TOKEN="$(cat ~/whatsapp-mcp/.auth_token)" \
+  docker.io/angelmanuel/whatsapp-mcp:latest
+
+claude mcp add --transport http whatsapp http://localhost:8081/mcp \
+  --header "Authorization: Bearer $(cat ~/whatsapp-mcp/.auth_token)" --scope user
+```
+
+- Any other token is `401`; no request can create a session.
+- The session lives directly in `/data`, as in 0.7 and earlier. It does not
+  depend on the token, so you can change `AUTH_TOKEN` without pairing again.
+- There is no operator API, `session_close` or idle cleanup.
+- `AUTH_TOKEN` together with `GATEWAY_KEY` or `OPERATOR_KEY` is a startup
+  error. Sessions created under `GATEWAY_KEY` are not served in this mode.
 
 ### Operator API
 
@@ -232,7 +255,7 @@ Most operators only touch these:
 | `TRANSPORT` | `http` | `http` (many sessions behind `GATEWAY_KEY`) or `stdio` (one session, no keys). |
 | `PORT` | `8081` | Serves `/mcp`, `/media` (upload), `/media/<sha256>` (download), `/sessions` and `/healthz`. |
 | `DATA_DIR` | `/data` | The only writable volume. Holds `sessions.db` (session ids → token hashes) and `sessions/<id>/`, one directory per session with its `session.db` (whatsmeow identity), `cache.db` (chat/message cache) and `media/` (attachment blobs). |
-| `GATEWAY_KEY` | — | **Required with `TRANSPORT=http`**; at least 32 characters (`openssl rand -hex 32`). Every request except `/healthz` and the operator API must send it as `X-Gateway-Key`, or gets `401 gateway_key`. Ignored in stdio mode. |
+| `GATEWAY_KEY` | — | **Required with `TRANSPORT=http`**, unless `AUTH_TOKEN` is set; at least 32 characters (`openssl rand -hex 32`). Every request except `/healthz` and the operator API must send it as `X-Gateway-Key`, or gets `401 gateway_key`. Ignored in stdio mode. |
 | `GATEWAY_KEY_FILE` | *(unset)* | Path of a file holding the gateway key (one trailing newline is stripped), instead of `GATEWAY_KEY`. Setting both is a startup error. |
 | `OPERATOR_KEY` | *(unset)* | Optional, HTTP mode. At least 32 characters and different from `GATEWAY_KEY`. Turns on the [operator API](#operator-api), `GET /sessions` and `DELETE /sessions/{id}`, which needs only `Authorization: Bearer <OPERATOR_KEY>`, and shows `/healthz` session counts to that bearer. Unset: no operator API and no counts. |
 | `OPERATOR_KEY_FILE` | *(unset)* | Path of a file holding the operator key, instead of `OPERATOR_KEY`. Setting both is a startup error. |
@@ -242,7 +265,8 @@ Most operators only touch these:
 | `LOCK_WAIT` | *(unset)* | Go duration (e.g. `2m`). When another process holds the `/data` flock or the Postgres advisory lock, keep retrying for up to this long instead of exiting at once; in HTTP mode the port opens while waiting, `/healthz` answers `200` and every other route `503 instance_lock_wait`. Unset/`0` exits immediately. See [Rolling deploys](#rolling-deploys-cloud-run). |
 | `STDIO_SESSION` | `default` | The one session served when `TRANSPORT=stdio`. Created on first start. |
 | `ADMIN_TOKEN` | — | **Removed in 0.9.** Setting it is a fatal startup error; `GATEWAY_KEY` now guards every route. See [Upgrading from 0.8](#upgrading-from-08). |
-| `AUTH_TOKEN` | — | **Removed in 0.8.** Setting it is a fatal startup error; see [Upgrading from 0.7](#upgrading-from-07). |
+| `AUTH_TOKEN` | *(unset)* | HTTP mode: selects [personal mode](#personal-mode), one session behind this bearer token. Use instead of `GATEWAY_KEY`, never with it. Ignored in stdio mode. |
+| `AUTH_TOKEN_FILE` | *(unset)* | Path of a file holding `AUTH_TOKEN`. Setting both is a startup error. |
 | `MTLS_CA_FILE` / `MTLS_CERT_FILE` / `MTLS_KEY_FILE` | *(unset)* | **Not implemented.** Setting any of them is a fatal startup error — there is no TLS listener, so they only ever served plaintext. Terminate TLS in a reverse proxy. |
 | `WHATSAPP_DEVICE_NAME` | `whatsapp-mcp` | Label shown on the user's phone. |
 | `LOG_LEVEL` | `info` | `debug`\|`info`\|`warn`\|`error`. |
@@ -586,13 +610,19 @@ gateway key.
 
 ## Upgrading from 0.7
 
-The multi-session release (0.8) replaced the single `AUTH_TOKEN` with
-per-session tokens and moved the old flat `/data` layout into
-`/data/sessions/<id>/`. The image refuses to start while `AUTH_TOKEN` is
-set, and logs these steps when it finds an old `/data/session.db`. Files
-are never moved automatically. Your phone stays linked: no re-pairing.
+**One phone, same setup.** Keep `AUTH_TOKEN`, keep the `/data` volume, swap
+the image. The server runs in [personal mode](#personal-mode): clients
+connect as before, the phone stays linked, and stored messages are carried
+over. Back up the volume first: once upgraded, an older image cannot read
+its `cache.db`. From 0.2, also drop `ADMIN_PORT` and any `8082` mapping; the
+admin port is gone and pairing happens through MCP.
 
-With 0.9 a session's id derives from its token, so pick the token first:
+(0.8 and 0.9 refused to start with `AUTH_TOKEN`, and emptied the message
+cache of a migrated volume.)
+
+**Hosting that phone next to others.** With `GATEWAY_KEY` each session has
+its own directory, whose name derives from its token. Files are not moved
+automatically:
 
 ```bash
 # 1. Mint the token the session will use, and derive its id.

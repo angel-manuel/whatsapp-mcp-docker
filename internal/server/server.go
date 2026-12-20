@@ -205,6 +205,9 @@ func (s *Server) openRegistry(ctx context.Context) (*sessions.Registry, sessions
 // and says exactly how to move it into a session. Files are never moved
 // automatically: a wrong guess here would unlink someone's phone.
 func (s *Server) warnLegacyLayout() {
+	if s.cfg.Personal() {
+		return // served in place
+	}
 	if _, err := os.Stat(filepath.Join(s.cfg.DataDir, "session.db")); err != nil {
 		return
 	}
@@ -220,7 +223,8 @@ func (s *Server) warnLegacyLayout() {
 	}
 	target := filepath.Join(s.cfg.SessionsDir(), "<session id>")
 	applog.WithEvent(s.log, "server.legacy_layout").Warn(
-		"found a pre-multi-session layout: "+legacy+" is not served. Pick the bearer token the session will use "+
+		"found a pre-multi-session layout: "+legacy+" is not served. To keep it as your one personal session, set AUTH_TOKEN instead of "+
+			"GATEWAY_KEY. To host it next to others, pick the bearer token the session will use "+
 			"and derive its session id, stop the container, move session.db*, cache.db* and media/ into "+
 			target+"/ (owned by uid 1000) and start it again: the first request with that token adopts the files. "+
 			"See \"Upgrading from 0.7\" in README.md",
@@ -280,12 +284,20 @@ func (s *Server) runStdio(ctx context.Context) error {
 // startupGate: /healthz passes while the process waits for the lock, which
 // is what lets a rolling deploy shift traffic and stop the old instance.
 func (s *Server) runHTTP(ctx context.Context) error {
+	serve := s.serveSessions
+	if s.cfg.Personal() {
+		serve = s.servePersonal
+	}
 	if s.cfg.LockWait <= 0 {
 		return s.lockAndRun(ctx, func(ctx context.Context) error {
-			return s.serveSessions(ctx, nil)
+			return serve(ctx, nil)
 		})
 	}
-	gate := newStartupGate(s.cfg.GatewayKey, s.cfg.OperatorKey)
+	guard := gatewayKeyGuard(s.cfg.GatewayKey)
+	if s.cfg.Personal() {
+		guard = authTokenGuard(s.cfg.AuthToken)
+	}
+	gate := newStartupGate(guard, s.cfg.OperatorKey)
 	hs, err := s.startHTTP(gate)
 	if err != nil {
 		return err
@@ -296,10 +308,10 @@ func (s *Server) runHTTP(ctx context.Context) error {
 	)
 	err = s.lockAndRun(ctx, func(ctx context.Context) error {
 		gate.setState(stateStarting)
-		return s.serveSessions(ctx, &gatedHTTP{gate: gate, hs: hs})
+		return serve(ctx, &gatedHTTP{gate: gate, hs: hs})
 	})
-	// serveSessions shuts the listener down itself before its sessions
-	// close; this covers giving up on the lock. shutdown is idempotent.
+	// serve shuts the listener down itself before its sessions close; this
+	// covers giving up on the lock. shutdown is idempotent.
 	if serr := hs.shutdown(); err == nil && serr != nil {
 		err = fmt.Errorf("http: %w", serr)
 	}
@@ -358,28 +370,64 @@ func (s *Server) serveSessions(ctx context.Context, early *gatedHTTP) error {
 		<-sweepDone
 	}()
 
-	handler := NewHandler(mgr, s.cfg.GatewayKey, s.cfg.OperatorKey, s.log)
-	var hs *httpServer
-	if early != nil {
-		hs = early.hs
-		early.gate.ready(handler)
-	} else if hs, err = s.startHTTP(handler); err != nil {
-		return err
-	}
-	applog.WithEvent(s.log, "mcp.start").Info("http server starting",
-		slog.String("addr", hs.addr),
+	return s.serveHTTP(ctx, NewHandler(mgr, s.cfg.GatewayKey, s.cfg.OperatorKey, s.log), early,
 		slog.Int("sessions", mgr.Count()),
 		slog.Int("max_sessions", s.cfg.MaxSessions),
 		slog.Duration("session_idle_ttl", s.cfg.SessionIdleTTL),
 	)
+}
+
+// servePersonal serves the one AUTH_TOKEN session until ctx is cancelled.
+//
+// The session lives at the root of DATA_DIR, where 0.7 and earlier kept
+// theirs, so an old volume works unchanged. It is not keyed by the token,
+// which can therefore be rotated without pairing again.
+func (s *Server) servePersonal(ctx context.Context, early *gatedHTTP) error {
+	if len(s.cfg.AuthToken) < config.MinGatewayKeyLen {
+		applog.WithEvent(s.log, "server.weak_auth_token").Warn(
+			"AUTH_TOKEN is short and is all that protects this WhatsApp account; prefer `openssl rand -hex 32`",
+			slog.Int("recommended_length", config.MinGatewayKeyLen))
+	}
+	opts := s.sessionOptions()
+	opts.DirLocked = true // lockAndRun holds DATA_DIR/.lock
+	id := s.cfg.StdioSession
+	sess, err := sessions.Open(id, s.cfg.DataDir, opts)
+	if err != nil {
+		return fmt.Errorf("open session %s: %w", id, err)
+	}
+	defer func() {
+		if err := sess.Close(); err != nil {
+			applog.WithEvent(s.log, "server.stop").Warn("session close",
+				slog.String("err", err.Error()))
+		}
+	}()
+	return s.serveHTTP(ctx, NewPersonalHandler(sess.Handler(), s.cfg.AuthToken), early,
+		slog.String("mode", "personal"))
+}
+
+// serveHTTP serves handler until ctx is cancelled or the listener fails,
+// switching an early listener over to it or opening one.
+func (s *Server) serveHTTP(ctx context.Context, handler http.Handler, early *gatedHTTP, attrs ...any) error {
+	var hs *httpServer
+	if early != nil {
+		hs = early.hs
+		early.gate.ready(handler)
+	} else {
+		var err error
+		if hs, err = s.startHTTP(handler); err != nil {
+			return err
+		}
+	}
+	applog.WithEvent(s.log, "mcp.start").Info("http server starting",
+		append([]any{slog.String("addr", hs.addr)}, attrs...)...)
 
 	select {
 	case <-hs.done:
 	case <-ctx.Done():
 	}
-	// The listener stops before the deferred sweeper, sessions and registry
-	// close, and those before Run releases the instance locks.
-	err = hs.shutdown()
+	// The listener stops before the caller's deferred session and registry
+	// closes, and those before Run releases the instance locks.
+	err := hs.shutdown()
 	applog.WithEvent(s.log, "mcp.stop").Info("http server stopped")
 	if err != nil {
 		return fmt.Errorf("http: %w", err)
