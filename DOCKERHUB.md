@@ -116,6 +116,7 @@ variables in the shell that launches Claude Code.
 | `SESSION_IDLE_TTL` | *(unset)* | Go duration ≥ `1h` (e.g. `720h`): idle sessions are logged out and deleted. Unpaired sessions count as idle from creation. Unset = never. |
 | `MAX_SESSIONS` | `20` | Cap on hosted sessions; a new token beyond it gets `503`. |
 | `STDIO_SESSION` | `default` | The one session served in stdio mode. |
+| `LOCK_WAIT` | *(unset)* | Go duration (e.g. `2m`): wait this long for another process to release the instance lock instead of exiting — for rolling deploys (Cloud Run). The port opens while waiting: `/healthz` → `200`, other routes → `503 instance_lock_wait`. Unset = exit at once. |
 | `MTLS_CA_FILE` / `MTLS_CERT_FILE` / `MTLS_KEY_FILE` | *(unset)* | **Not implemented.** Setting any of them is a fatal startup error — there is no TLS listener. Terminate TLS in a reverse proxy. |
 | `WHATSAPP_DEVICE_NAME` | `whatsapp-mcp` | Label shown on the user's phone. |
 | `LOG_LEVEL` | `info` | `debug` \| `info` \| `warn` \| `error`. |

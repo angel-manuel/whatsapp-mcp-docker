@@ -18,7 +18,7 @@ var allVars = []string{
 	"MTLS_CA_FILE", "MTLS_CERT_FILE", "MTLS_KEY_FILE",
 	"WHATSAPP_DEVICE_NAME", "FFMPEG_PATH", "ENABLE_PPROF",
 	"MEDIA_MAX_BYTES", "MEDIA_TTL", "MEDIA_SWEEP_INTERVAL",
-	"MEDIA_MAX_UPLOAD_BYTES",
+	"MEDIA_MAX_UPLOAD_BYTES", "LOCK_WAIT",
 }
 
 func clearEnv(t *testing.T) {
@@ -192,6 +192,35 @@ func TestLoad_SessionIdleTTLRejectsBadValues(t *testing.T) {
 				t.Fatalf("Load: want error for SESSION_IDLE_TTL=%q", v)
 			}
 		})
+	}
+}
+
+func TestLoad_LockWait(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("TRANSPORT", "http")
+	t.Setenv("GATEWAY_KEY", testGatewayKey)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.LockWait != 0 {
+		t.Errorf("default LockWait = %s, want 0 (fail fast)", cfg.LockWait)
+	}
+
+	t.Setenv("LOCK_WAIT", "2m")
+	if cfg, err = Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.LockWait != 2*time.Minute {
+		t.Errorf("LockWait = %s, want 2m", cfg.LockWait)
+	}
+
+	for _, v := range []string{"-1s", "soon"} {
+		t.Setenv("LOCK_WAIT", v)
+		if _, err := Load(); err == nil {
+			t.Errorf("Load: want error for LOCK_WAIT=%q", v)
+		}
 	}
 }
 
