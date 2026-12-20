@@ -244,6 +244,7 @@ Most operators only touch these:
 | `SESSION_IDLE_TTL` | *(unset)* | Go duration (e.g. `720h`), at least `1h`. Sessions idle this long are logged out and deleted; see [Sessions](#sessions) for what "idle" means. Unset/`0` never deletes them. |
 | `MAX_SESSIONS` | `20` | Cap on hosted sessions. Each holds a live WhatsApp socket and its own database handles. A new token beyond it gets `503 session_limit`. |
 | `DATABASE_URL` | *(unset)* | `postgres://…` moves the session registry, every session's WhatsApp identity and its cache into Postgres, one schema per session. Unset keeps everything in SQLite files under `DATA_DIR`. Media stays under `DATA_DIR` either way. See [Postgres](#postgres). |
+| `LOCK_WAIT` | *(unset)* | Go duration (e.g. `2m`). When another process holds the `/data` flock or the Postgres advisory lock, keep retrying for up to this long instead of exiting at once; in HTTP mode the port opens while waiting, `/healthz` answers `200` and every other route `503 instance_lock_wait`. Unset/`0` exits immediately. See [Rolling deploys](#rolling-deploys-cloud-run). |
 | `STDIO_SESSION` | `default` | The one session served when `TRANSPORT=stdio`. Created on first start. |
 | `ADMIN_TOKEN` | — | **Removed in 0.9.** Setting it is a fatal startup error; `GATEWAY_KEY` now guards every route. See [Upgrading from 0.8](#upgrading-from-08). |
 | `AUTH_TOKEN` | — | **Removed in 0.8.** Setting it is a fatal startup error; see [Upgrading from 0.7](#upgrading-from-07). |
@@ -295,7 +296,8 @@ Layout in that database:
   Postgres advisory lock at startup, and another per session, so two containers
   pointed at the same database cannot both drive a session (that would corrupt
   its ratchets). The second one exits with `lock database: another whatsapp-mcp
-  process is using this DATABASE_URL`.
+  process is using this DATABASE_URL` — or, with `LOCK_WAIT`, waits for the
+  first to let go (see [Rolling deploys](#rolling-deploys-cloud-run)).
 - **Connections:** each open session keeps a pool of up to 5 (one is pinned
   for its lock), plus 3 for the registry and server lock. Budget about
   `5 × MAX_SESSIONS + 3`.
@@ -309,6 +311,42 @@ Layout in that database:
 - There is no SQLite → Postgres copy tool. Switching backends means
   re-pairing; the cache rebuilds itself from WhatsApp's history sync and
   `cache_sync`.
+
+## Rolling deploys (Cloud Run)
+
+Platforms that roll a deploy by starting the new instance *before* stopping
+the old one — Cloud Run, a Kubernetes `RollingUpdate` with `maxSurge` — meet
+the one-process lock: the new instance finds it held and, by default, exits.
+On Cloud Run that is a crash loop, because the old instance is only stopped
+once the new one passes its startup probe.
+
+Set `LOCK_WAIT` (e.g. `2m`) to make startup wait instead:
+
+1. The HTTP port opens at once. `/healthz` answers `200`
+   `{"status":"ok","state":"waiting_for_lock"}`, so the startup probe passes
+   and the platform shifts traffic and sends `SIGTERM` to the old instance.
+2. Meanwhile every other route still checks `X-Gateway-Key` (`401
+   gateway_key`), then answers `503` with `Retry-After: 5` and
+   `{"code":"instance_lock_wait"}`; once the lock is held and sessions are
+   opening, `{"code":"starting"}`. Clients see a few seconds of retryable
+   errors, not a failed deploy.
+3. The old instance, on `SIGTERM`, stops its listener (up to 10s for
+   in-flight requests), closes every session and only then releases its
+   locks. Even if it is killed first, Postgres drops an advisory lock as soon
+   as its connection dies, and the kernel drops a `flock` with the process.
+4. The new instance retries every second, takes the lock, opens the sessions
+   and serves normally.
+
+If the lock is still held when `LOCK_WAIT` runs out, the process exits
+non-zero (`... (still held after LOCK_WAIT=2m)`). Pick a value comfortably
+above the platform's shutdown grace period (Cloud Run: 10s by default).
+`LOCK_WAIT` never lets two processes hold the lock at once — it only changes
+what the second does while waiting.
+
+On Cloud Run, run the service with `--min-instances=1 --max-instances=1`
+(sessions are long-lived WhatsApp sockets, and only one instance can hold
+the lock), `--no-cpu-throttling`, `DATABASE_URL` for state, and a startup
+probe on `/healthz`.
 
 ## Media
 
@@ -492,7 +530,8 @@ Full pairing contract — events, error codes — is in
   message; the binary acquires an exclusive `flock` on `/data/.lock` (and
   each session on `/data/sessions/<id>/.lock`) at startup and exits non-zero
   if another process owns it. With `DATABASE_URL` set, Postgres advisory
-  locks play the same role per database and per session.
+  locks play the same role per database and per session. `LOCK_WAIT` turns
+  the exit into a bounded wait, for rolling deploys.
 - **`/data` is the only persistent volume.** `DELETE /sessions/{id}` (or the
   tenant's own `session_close`) resets one session; `docker volume rm whatsapp-mcp-data` resets them all.
   Preserve the volume across container restarts to avoid re-pairing.
@@ -508,7 +547,9 @@ Full pairing contract — events, error codes — is in
   ids: `{"status":"ok","sessions":{"connected":3,"unpaired":1}}`. Use
   `GET /sessions` for per-session state. With `OPERATOR_KEY` set, the counts
   (how many tenants the gateway hosts) are only shown to
-  `Authorization: Bearer <OPERATOR_KEY>`; anyone else gets `{"status":"ok"}`.
+  `Authorization: Bearer <OPERATOR_KEY>`; anyone else gets `{"status":"ok"}`. While
+  waiting under `LOCK_WAIT` it reports
+  `{"status":"ok","state":"waiting_for_lock"}` (then `"starting"`) instead.
 - **Media is a bounded store, per session.** `$DATA_DIR/sessions/<id>/media`
   holds both attachments fetched by `download_media` and bytes staged via
   `POST /media`, capped by `MEDIA_MAX_BYTES` / `MEDIA_TTL` (and per-request
