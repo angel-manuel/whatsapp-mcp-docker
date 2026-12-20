@@ -35,12 +35,11 @@ type Config struct {
 	// /healthz must present in X-Gateway-Key. Mandatory in HTTP mode;
 	// ignored in stdio mode. Read from GATEWAY_KEY or GATEWAY_KEY_FILE.
 	GatewayKey string
-	// OperatorKey, when set, is additionally required — as
-	// "Authorization: Bearer <key>" — on the operator routes GET /sessions
-	// and DELETE /sessions/{id}, which otherwise only need the gateway key
-	// every tenant request carries. It also hides /healthz's session counts
-	// from anyone without it. Optional; HTTP mode only. Read from
-	// OPERATOR_KEY or OPERATOR_KEY_FILE.
+	// OperatorKey turns on the operator routes GET /sessions and DELETE
+	// /sessions/{id}, which then need only "Authorization: Bearer <key>",
+	// and shows /healthz's session counts to that bearer. Unset, those
+	// routes do not exist. HTTP mode only. Read from OPERATOR_KEY or
+	// OPERATOR_KEY_FILE.
 	OperatorKey string
 	// MaxSessions caps how many WhatsApp sessions this process hosts. Each
 	// one holds a live websocket and its own database handles.
@@ -201,11 +200,11 @@ var ErrLegacyAuthToken = errors.New("AUTH_TOKEN was removed in the multi-session
 	"Unset AUTH_TOKEN and follow \"Upgrading from 0.7\" in README.md to migrate an existing /data volume")
 
 // ErrLegacyAdminToken is returned when the 0.8 ADMIN_TOKEN variable is
-// still set. Its job — guarding /sessions — is now done by GATEWAY_KEY,
-// which guards every route; ignoring it silently could leave an operator
+// still set. Its job — guarding /sessions — is now done by OPERATOR_KEY,
+// which turns those routes on; ignoring it silently could leave an operator
 // believing a credential is in force that no longer exists.
-var ErrLegacyAdminToken = errors.New("ADMIN_TOKEN was removed in 0.9: GATEWAY_KEY (sent as X-Gateway-Key) " +
-	"now guards every HTTP route, /sessions included. Unset ADMIN_TOKEN and set GATEWAY_KEY; " +
+var ErrLegacyAdminToken = errors.New("ADMIN_TOKEN was removed in 0.9. Unset it and set GATEWAY_KEY, which every " +
+	"tenant request must send as X-Gateway-Key; to keep GET /sessions and DELETE /sessions/{id}, set OPERATOR_KEY; " +
 	"see \"Upgrading from 0.8\" in README.md")
 
 // loadSecret reads name or name_FILE (one trailing newline stripped), e.g.

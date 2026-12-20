@@ -67,7 +67,7 @@ const (
 // locks under LOCK_WAIT and then opens its sessions. /healthz answers 200
 // so a platform's startup probe passes — on Cloud Run that is what shifts
 // traffic and stops the old instance, releasing the lock. Every other route
-// still requires the gateway key, then answers 503 with Retry-After. Once
+// still requires its usual key, then answers 503 with Retry-After. Once
 // ready is called, every request goes to the real handler.
 type startupGate struct {
 	next    atomic.Pointer[http.Handler]
@@ -75,12 +75,15 @@ type startupGate struct {
 	waiting http.Handler
 }
 
-func newStartupGate(gatewayKey string) *startupGate {
+func newStartupGate(gatewayKey, operatorKey string) *startupGate {
 	g := &startupGate{}
 	g.setState(stateWaitingForLock)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", g.healthz)
 	mux.Handle("/", requireGatewayKey(gatewayKey, http.HandlerFunc(g.unavailable)))
+	if op := newSecret(operatorKey); op.set {
+		operatorRoutes(mux, op, g.unavailable, g.unavailable)
+	}
 	g.waiting = mux
 	return g
 }

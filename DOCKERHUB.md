@@ -53,7 +53,7 @@ docker run -d \
   docker.io/angelmanuel/whatsapp-mcp:latest
 ```
 
-- `8081` — MCP HTTP transport, media byte routes and the `/sessions` operator API.
+- `8081` — MCP HTTP transport, media byte routes, `/healthz` and the optional `/sessions` operator API.
   Without `GATEWAY_KEY` (≥ 32 characters) the server refuses to start.
 - `/data` — the only writable volume; holds `sessions.db` and one
   `sessions/<id>/` directory per session. Preserve it across restarts to
@@ -66,12 +66,10 @@ docker run -d \
 ```
 
 Any 32–512 random-looking characters of `A-Z a-z 0-9 - . _ ~` work. The
-server stores only its hash. `GET /sessions` lists sessions and their
-status; `DELETE /sessions/{id}` unlinks and wipes one, as does the
-`session_close` tool from inside a session. On a shared deployment set
-`OPERATOR_KEY` so those operator routes also need
-`Authorization: Bearer <OPERATOR_KEY>` — otherwise every tenant holding the
-gateway key can use them.
+server stores only its hash. The `session_close` tool unlinks
+and wipes a session from inside it. To list and delete sessions from outside,
+set `OPERATOR_KEY`: `GET /sessions` and `DELETE /sessions/{id}` then accept
+`Authorization: Bearer <OPERATOR_KEY>`. Without it they do not exist.
 
 ### 3. Configure the MCP in Claude Code
 
@@ -114,9 +112,9 @@ variables in the shell that launches Claude Code.
 | `TRANSPORT` | `http` | `http` (many sessions behind `GATEWAY_KEY`) or `stdio` (one session, `STDIO_SESSION`, no keys). |
 | `PORT` | `8081` | Serves `/mcp`, the media byte routes (`POST /media`, `GET /media/<sha256>`), `/sessions` and `/healthz`. |
 | `DATA_DIR` | `/data` | Persistent state: `sessions.db` (ids → token hashes) and `sessions/<id>/` (`session.db`, `cache.db`, `media/`). |
-| `GATEWAY_KEY` | — | **Required in http mode**, ≥ 32 characters. Every request but `/healthz` must send it as `X-Gateway-Key`. |
+| `GATEWAY_KEY` | — | **Required in http mode**, ≥ 32 characters. Every request but `/healthz` and the operator API must send it as `X-Gateway-Key`. |
 | `GATEWAY_KEY_FILE` | *(unset)* | File holding the gateway key, instead of `GATEWAY_KEY`. |
-| `OPERATOR_KEY` / `OPERATOR_KEY_FILE` | *(unset)* | Optional, ≥ 32 characters, ≠ `GATEWAY_KEY`. When set, `GET /sessions` and `DELETE /sessions/{id}` also need `Authorization: Bearer <OPERATOR_KEY>`, and `/healthz` session counts are shown only to it. |
+| `OPERATOR_KEY` / `OPERATOR_KEY_FILE` | *(unset)* | Optional, ≥ 32 characters, ≠ `GATEWAY_KEY`. Turns on `GET /sessions` and `DELETE /sessions/{id}`, which need only `Authorization: Bearer <OPERATOR_KEY>`, and shows `/healthz` session counts to it. Unset: neither exists. |
 | `SESSION_IDLE_TTL` | *(unset)* | Go duration ≥ `1h` (e.g. `720h`): idle sessions are logged out and deleted. Unpaired sessions count as idle from creation. Unset = never. |
 | `MAX_SESSIONS` | `20` | Cap on hosted sessions; a new token beyond it gets `503`. |
 | `STDIO_SESSION` | `default` | The one session served in stdio mode. |

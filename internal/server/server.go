@@ -285,7 +285,7 @@ func (s *Server) runHTTP(ctx context.Context) error {
 			return s.serveSessions(ctx, nil)
 		})
 	}
-	gate := newStartupGate(s.cfg.GatewayKey)
+	gate := newStartupGate(s.cfg.GatewayKey, s.cfg.OperatorKey)
 	hs, err := s.startHTTP(gate)
 	if err != nil {
 		return err
@@ -357,13 +357,6 @@ func (s *Server) serveSessions(ctx context.Context, early *gatedHTTP) error {
 		stopSweep()
 		<-sweepDone
 	}()
-
-	if s.cfg.OperatorKey == "" {
-		applog.WithEvent(s.log, "server.operator_key").Warn(
-			"OPERATOR_KEY is not set: GET /sessions and DELETE /sessions/{id} are protected only by " +
-				"GATEWAY_KEY, which every tenant request carries, so any client holding it can list and delete " +
-				"every session. Set OPERATOR_KEY to require a separate operator credential")
-	}
 
 	handler := NewHandler(mgr, s.cfg.GatewayKey, s.cfg.OperatorKey, s.log)
 	var hs *httpServer
