@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.10.0](https://github.com/angel-manuel/whatsapp-mcp-docker/compare/v0.9.0...v0.10.0) (2026-12-24)
+
+
+### ⚠ BREAKING CHANGES
+
+* GET /sessions and DELETE /sessions/{id} are 404 unless OPERATOR_KEY is set, and then take Authorization: Bearer <OPERATOR_KEY> instead of X-Gateway-Key. /healthz reports session counts only to that bearer.
+
+### Features
+
+* optional OPERATOR_KEY for the session admin routes ([15ed6b6](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/15ed6b635f90725673f6ae4cc34da93fb39ba271))
+* personal mode, one session behind AUTH_TOKEN ([f9b4d73](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/f9b4d73e46b2d08da1e62db2d7277dd3314f1ea7))
+* personal mode, one session behind AUTH_TOKEN ([c4c80c2](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/c4c80c23d244836b1ffcc14c0816f5cd7e8e5851))
+* serve the session admin routes only with OPERATOR_KEY ([42cc3d5](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/42cc3d5de826a4890c846e338952fdec8fbb8601))
+* wait for the instance lock instead of exiting ([56fd050](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/56fd050f7948c496848a17db2aac07cd8a61f816))
+* wait for the instance lock instead of exiting ([6748c2c](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/6748c2c27523e55f589d98949da46daae12697e9))
+
+
+### Bug Fixes
+
+* **deps:** bump github.com/mark3labs/mcp-go ([bf1c217](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/bf1c21762f9c494b0d291169f3ec5e6b06770d62))
+* **deps:** bump github.com/mark3labs/mcp-go from 1.8.0 to 1.9.0 in the go-dependencies group ([427167e](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/427167e6b47f23c0c0db74fadd681d9b8789489b))
+* **deps:** bump golang.org/x/crypto ([404e28c](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/404e28c982e50dfa14d03bcb309f030b9dde4cd9))
+* **deps:** bump golang.org/x/crypto from 0.61.0 to 0.62.0 in the crypto group ([07c9294](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/07c92942d1a50c405417ef9a63db10b7c1fefb99))
+* **deps:** bump whatsmeow to restore connectivity (405 client outdated) ([7f95af1](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/7f95af1eafdf2532b2644d1d25dc2cd2ea90a156))
+* **deps:** bump whatsmeow to restore connectivity (405 client outdated) ([c6ca89a](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/c6ca89a68e1c3b9b794b294c2cf12ba175f1565f))
+* keep cached messages when upgrading from 0.7 or earlier ([5bd31cf](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/5bd31cfe108391864053a4b974e1f4471116cbba))
+
 ## [0.9.0](https://github.com/angel-manuel/whatsapp-mcp-docker/compare/v0.8.0...v0.9.0) (2026-12-15)
 
 
