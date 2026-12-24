@@ -666,9 +666,9 @@ every push to `master`, release-please keeps a
 version and the generated `CHANGELOG.md`.
 
 **Merging that PR is the whole release procedure.** release-please then
-tags `vX.Y.Z` and opens the GitHub release, and the `release` workflow
-builds both image variants for `linux/amd64` + `linux/arm64`, pushes
-`X.Y.Z`, `X.Y.Z-slim`, `X.Y`, and (for non-prerelease tags)
+tags `vX.Y.Z`, opens the GitHub release and starts the separate `release`
+workflow, which builds both image variants for `linux/amd64` +
+`linux/arm64`, pushes `X.Y.Z`, `X.Y.Z-slim`, `X.Y`, and (for non-prerelease tags)
 `latest` / `latest-slim` to Docker Hub, then appends the immutable
 digests and SPDX SBOMs (via `syft`) to that release.
 
@@ -676,7 +676,8 @@ Version bumps follow SemVer with `bump-minor-pre-major`: while the
 project is pre-1.0, `feat:` and breaking changes bump the minor, `fix:`
 bumps the patch. Pushing a `vX.Y.Z` tag by hand still works and runs the
 same build — useful for a one-off or a backfill, but it bypasses the
-changelog.
+changelog. To rebuild an existing release, run the `release` workflow from
+the Actions tab with its tag.
 
 [rp]: https://github.com/googleapis/release-please
 [cc]: https://www.conventionalcommits.org/
