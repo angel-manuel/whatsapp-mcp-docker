@@ -29,14 +29,6 @@ var upgradeTable = dbutil.BuildUpgradeTable().WithFSPath(upgradesFS, "upgrades")
 // whatsmeow's own version table so both can share one Postgres schema.
 const VersionTable = "cache_version"
 
-// legacyTables are the tables written by the pre-dbutil migration system.
-// A cache.db that still has _schema_version is dropped and rebuilt: the
-// cache is a re-syncable mirror, so starting empty loses nothing durable.
-var legacyTables = []string{
-	"messages_fts", "poll_votes", "poll_options", "polls", "reactions",
-	"jid_aliases", "nicknames", "contacts", "messages", "chats", "_schema_version",
-}
-
 // Store is a handle to the cache database.
 type Store struct {
 	db     *DB
@@ -118,20 +110,12 @@ func newStore(db *sql.DB, dialect dbutil.Dialect, path string, owns bool) (*Stor
 	}, nil
 }
 
-// Migrate brings the schema up to date. A cache written by the pre-dbutil
-// migration system is dropped first and rebuilt empty.
+// Migrate brings the schema up to date. Rows of a cache written by the
+// pre-0.8 migration system are carried over (see legacy.go).
 func (s *Store) Migrate(ctx context.Context) error {
 	if s.db.dialect == dbutil.SQLite {
-		legacy, err := s.dbu.TableExists(ctx, "_schema_version")
-		if err != nil {
-			return fmt.Errorf("cache: check legacy schema: %w", err)
-		}
-		if legacy {
-			for _, t := range legacyTables {
-				if _, err := s.db.ExecContext(ctx, "DROP TABLE IF EXISTS "+t); err != nil {
-					return fmt.Errorf("cache: drop legacy table %s: %w", t, err)
-				}
-			}
+		if err := s.setLegacyAside(ctx); err != nil {
+			return fmt.Errorf("cache: set legacy tables aside: %w", err)
 		}
 	}
 	// dbutil decides whether the version table exists by asking
@@ -144,6 +128,11 @@ func (s *Store) Migrate(ctx context.Context) error {
 	}
 	if err := s.dbu.Upgrade(ctx); err != nil {
 		return fmt.Errorf("cache: upgrade schema: %w", err)
+	}
+	if s.db.dialect == dbutil.SQLite {
+		if err := s.importLegacy(ctx); err != nil {
+			return fmt.Errorf("cache: import legacy rows: %w", err)
+		}
 	}
 	return nil
 }

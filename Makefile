@@ -99,7 +99,6 @@ run-master:
 	@echo
 	@echo "container: $(TEST_CONTAINER)  image: $(IMAGE):$(TEST_IMAGE_TAG)"
 	@echo "MCP HTTP endpoint: $(MCP_URL)"
-	@echo "operator API:      $(BASE_URL)/sessions  (X-Gateway-Key)"
 	@echo
 	@echo "next:"
 	@echo "  export WHATSAPP_MCP_GATEWAY_KEY=\$$(cat $(GATEWAY_KEY_FILE))"

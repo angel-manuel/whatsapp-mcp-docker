@@ -78,6 +78,10 @@ type Options struct {
 	// offered.
 	CloseSession func(ctx context.Context, id string) (Deleted, error)
 
+	// DirLocked says the caller holds the session directory's flock. See
+	// wa.Config.DirLocked.
+	DirLocked bool
+
 	Logger *slog.Logger
 }
 
@@ -156,6 +160,7 @@ func Open(id, dir string, opts Options) (_ *Session, err error) {
 		PairDeviceName: opts.PairDeviceName,
 		EventHook:      ingestor.HandleEvent,
 		DeferConnect:   true,
+		DirLocked:      opts.DirLocked,
 		Logger:         wa.SlogAdapter(applog.WithEvent(log, "wa.whatsmeow")),
 	}); err != nil {
 		return nil, fmt.Errorf("wa open: %w", err)

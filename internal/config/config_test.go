@@ -12,13 +12,13 @@ import (
 // setting only what it wants, so tests do not leak values across cases.
 var allVars = []string{
 	"TRANSPORT", "BIND_ADDR", "PORT", "DATA_DIR",
-	"LOG_LEVEL", "LOG_FORMAT", "AUTH_TOKEN", "ADMIN_TOKEN",
+	"LOG_LEVEL", "LOG_FORMAT", "AUTH_TOKEN", "AUTH_TOKEN_FILE", "ADMIN_TOKEN",
 	"GATEWAY_KEY", "GATEWAY_KEY_FILE", "SESSION_IDLE_TTL",
 	"MAX_SESSIONS", "STDIO_SESSION", "DATABASE_URL",
 	"MTLS_CA_FILE", "MTLS_CERT_FILE", "MTLS_KEY_FILE",
 	"WHATSAPP_DEVICE_NAME", "FFMPEG_PATH", "ENABLE_PPROF",
 	"MEDIA_MAX_BYTES", "MEDIA_TTL", "MEDIA_SWEEP_INTERVAL",
-	"MEDIA_MAX_UPLOAD_BYTES", "LOCK_WAIT",
+	"MEDIA_MAX_UPLOAD_BYTES", "OPERATOR_KEY", "OPERATOR_KEY_FILE", "LOCK_WAIT",
 }
 
 func clearEnv(t *testing.T) {
@@ -153,6 +153,67 @@ func TestLoad_GatewayKeyFile(t *testing.T) {
 	}
 }
 
+const testOperatorKey = "fedcba9876543210fedcba9876543210"
+
+func TestLoad_OperatorKey(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("TRANSPORT", "http")
+	t.Setenv("GATEWAY_KEY", testGatewayKey)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load without OPERATOR_KEY: %v; it is optional", err)
+	}
+	if cfg.OperatorKey != "" {
+		t.Errorf("OperatorKey = %q, want empty", cfg.OperatorKey)
+	}
+
+	t.Setenv("OPERATOR_KEY", testOperatorKey)
+	if cfg, err = Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.OperatorKey != testOperatorKey {
+		t.Errorf("OperatorKey = %q", cfg.OperatorKey)
+	}
+
+	path := filepath.Join(t.TempDir(), "operator_key")
+	if err := os.WriteFile(path, []byte(testOperatorKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPERATOR_KEY_FILE", path)
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "not both") {
+		t.Errorf("OPERATOR_KEY and OPERATOR_KEY_FILE: err = %v, want 'not both'", err)
+	}
+	t.Setenv("OPERATOR_KEY", "")
+	if cfg, err = Load(); err != nil {
+		t.Fatalf("Load with OPERATOR_KEY_FILE: %v", err)
+	}
+	if cfg.OperatorKey != testOperatorKey {
+		t.Errorf("OperatorKey from file = %q", cfg.OperatorKey)
+	}
+}
+
+func TestLoad_OperatorKeyRejectsShortOrGatewayKey(t *testing.T) {
+	for name, tc := range map[string]struct{ key, want string }{
+		"short":       {"short-operator-key", "at least"},
+		"gateway key": {testGatewayKey, "differ"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clearEnv(t)
+			t.Setenv("TRANSPORT", "http")
+			t.Setenv("GATEWAY_KEY", testGatewayKey)
+			t.Setenv("OPERATOR_KEY", tc.key)
+			_, err := Load()
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+			if strings.Contains(err.Error(), tc.key) {
+				t.Errorf("error echoes the key: %v", err)
+			}
+		})
+	}
+}
+
 func TestLoad_StdioIgnoresGatewayKey(t *testing.T) {
 	clearEnv(t)
 	t.Setenv("TRANSPORT", "stdio")
@@ -242,24 +303,41 @@ func TestLoad_LegacyAdminTokenFatal(t *testing.T) {
 	}
 }
 
-// TestLoad_LegacyAuthTokenFatal pins the breaking change: a 0.7 deployment
-// that still sets AUTH_TOKEN must fail loudly and point at the migration,
-// not boot with a token that no longer protects anything.
-func TestLoad_LegacyAuthTokenFatal(t *testing.T) {
-	for _, transport := range []string{"http", "stdio"} {
-		t.Run(transport, func(t *testing.T) {
-			clearEnv(t)
-			t.Setenv("TRANSPORT", transport)
-			t.Setenv("AUTH_TOKEN", "secret")
+// A 0.7 deployment sets only AUTH_TOKEN, of any length, and must still boot.
+func TestLoad_AuthTokenSelectsPersonalMode(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("AUTH_TOKEN", "secret")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.Personal() || cfg.AuthToken != "secret" {
+		t.Errorf("Personal() = %v, AuthToken = %q", cfg.Personal(), cfg.AuthToken)
+	}
 
+	clearEnv(t)
+	path := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(path, []byte("from-file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AUTH_TOKEN_FILE", path)
+	if cfg, err = Load(); err != nil || cfg.AuthToken != "from-file" {
+		t.Errorf("AUTH_TOKEN_FILE: cfg = %+v, err = %v", cfg, err)
+	}
+}
+
+func TestLoad_AuthTokenExcludesHostingKeys(t *testing.T) {
+	for _, other := range []string{"GATEWAY_KEY", "OPERATOR_KEY"} {
+		t.Run(other, func(t *testing.T) {
+			clearEnv(t)
+			t.Setenv("AUTH_TOKEN", "personal-token")
+			t.Setenv(other, strings.Repeat("k", MinGatewayKeyLen))
 			_, err := Load()
-			if err == nil {
-				t.Fatal("Load: want error, got nil")
+			if err == nil || !strings.Contains(err.Error(), other) {
+				t.Fatalf("err = %v, want a refusal naming %s", err, other)
 			}
-			for _, want := range []string{"AUTH_TOKEN", "GATEWAY_KEY", "README"} {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("error %q should mention %q", err, want)
-				}
+			if strings.Contains(err.Error(), "personal-token") {
+				t.Errorf("error echoes the token: %v", err)
 			}
 		})
 	}

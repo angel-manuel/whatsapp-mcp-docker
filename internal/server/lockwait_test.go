@@ -132,7 +132,7 @@ func getJSON(t *testing.T, method, url, gatewayKey string) (*http.Response, map[
 // only after the gateway key check, as always.
 func TestStartupGate_HealthzUpOtherRoutes503(t *testing.T) {
 	t.Parallel()
-	gate := newStartupGate(testGatewayKey)
+	gate := newStartupGate(gatewayKeyGuard(testGatewayKey), testOperatorKey)
 	ts := httptest.NewServer(gate)
 	defer ts.Close()
 
@@ -144,8 +144,7 @@ func TestStartupGate_HealthzUpOtherRoutes503(t *testing.T) {
 	for _, rt := range []struct{ method, path string }{
 		{http.MethodPost, "/mcp"},
 		{http.MethodGet, "/media/" + strings.Repeat("ab", 32)},
-		{http.MethodGet, "/sessions"},
-		{http.MethodDelete, "/sessions/x"},
+		{http.MethodPost, "/sessions"},
 	} {
 		resp, body := getJSON(t, rt.method, ts.URL+rt.path, "wrong")
 		if resp.StatusCode != http.StatusUnauthorized || body["code"] != "gateway_key" {
@@ -157,6 +156,23 @@ func TestStartupGate_HealthzUpOtherRoutes503(t *testing.T) {
 		}
 		if resp.Header.Get("Retry-After") == "" {
 			t.Errorf("%s %s: no Retry-After", rt.method, rt.path)
+		}
+	}
+
+	// The operator key alone opens the operator routes here too.
+	for bearer, want := range map[string]int{
+		testOperatorKey: http.StatusServiceUnavailable,
+		"wrong":         http.StatusUnauthorized,
+	} {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/sessions", nil)
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("GET /sessions bearer=%q: %d, want %d", bearer, resp.StatusCode, want)
 		}
 	}
 
@@ -246,8 +262,8 @@ func TestRun_LockWaitTakesOverWhenFirstStops(t *testing.T) {
 	}()
 
 	waitHealthz(t, base2+"/healthz", func(b map[string]any) bool { return b["state"] == stateWaitingForLock })
-	if resp, body := getJSON(t, http.MethodGet, base2+"/sessions", testGatewayKey); resp.StatusCode != http.StatusServiceUnavailable || body["code"] != "instance_lock_wait" {
-		t.Fatalf("GET /sessions while waiting: %d %v, want 503 instance_lock_wait", resp.StatusCode, body)
+	if resp, body := getJSON(t, http.MethodGet, base2+"/mcp", testGatewayKey); resp.StatusCode != http.StatusServiceUnavailable || body["code"] != "instance_lock_wait" {
+		t.Fatalf("GET /mcp while waiting: %d %v, want 503 instance_lock_wait", resp.StatusCode, body)
 	}
 
 	cancel1()
@@ -256,9 +272,9 @@ func TestRun_LockWaitTakesOverWhenFirstStops(t *testing.T) {
 		t.Fatalf("first Run: %v", err)
 	}
 
-	waitHealthz(t, base2+"/healthz", func(b map[string]any) bool { return b["state"] == nil && b["sessions"] != nil })
-	if resp, body := getJSON(t, http.MethodGet, base2+"/sessions", testGatewayKey); resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /sessions after takeover: %d %v, want 200", resp.StatusCode, body)
+	waitHealthz(t, base2+"/healthz", func(b map[string]any) bool { return b["state"] == nil })
+	if resp, body := getJSON(t, http.MethodGet, base2+"/mcp", testGatewayKey); body["code"] != "unauthorized" {
+		t.Fatalf("GET /mcp after takeover: %d %v, want the real handler's 401 unauthorized", resp.StatusCode, body)
 	}
 }
 

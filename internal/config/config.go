@@ -35,6 +35,17 @@ type Config struct {
 	// /healthz must present in X-Gateway-Key. Mandatory in HTTP mode;
 	// ignored in stdio mode. Read from GATEWAY_KEY or GATEWAY_KEY_FILE.
 	GatewayKey string
+	// AuthToken selects personal mode: HTTP serves one session, at the root
+	// of DataDir, to requests bearing this token and nothing else. It
+	// excludes GatewayKey. Ignored in stdio mode. Read from AUTH_TOKEN or
+	// AUTH_TOKEN_FILE.
+	AuthToken string
+	// OperatorKey turns on the operator routes GET /sessions and DELETE
+	// /sessions/{id}, which then need only "Authorization: Bearer <key>",
+	// and shows /healthz's session counts to that bearer. Unset, those
+	// routes do not exist. HTTP mode only. Read from OPERATOR_KEY or
+	// OPERATOR_KEY_FILE.
+	OperatorKey string
 	// MaxSessions caps how many WhatsApp sessions this process hosts. Each
 	// one holds a live websocket and its own database handles.
 	MaxSessions int
@@ -56,14 +67,18 @@ type Config struct {
 	// StdioSession names the single session served in stdio mode, which has
 	// no HTTP admin API to create one. It is created on first start.
 	StdioSession string
-	// legacyAuthToken and legacyAdminToken record that the removed
-	// AUTH_TOKEN / ADMIN_TOKEN variables are still set, so Validate can
-	// refuse to start instead of silently ignoring them.
-	legacyAuthToken  bool
+	// legacyAdminToken records that the removed ADMIN_TOKEN variable is
+	// still set, so Validate can refuse to start instead of silently
+	// ignoring it.
 	legacyAdminToken bool
+	// authTokenErr is an AUTH_TOKEN / AUTH_TOKEN_FILE problem found while
+	// loading, reported by Validate only in HTTP mode.
+	authTokenErr error
 	// gatewayKeyErr is a GATEWAY_KEY / GATEWAY_KEY_FILE problem found while
 	// loading, reported by Validate only in HTTP mode.
-	gatewayKeyErr  error
+	gatewayKeyErr error
+	// operatorKeyErr is the same for OPERATOR_KEY / OPERATOR_KEY_FILE.
+	operatorKeyErr error
 	MTLSCAFile     string
 	MTLSCertFile   string
 	MTLSKeyFile    string
@@ -105,6 +120,9 @@ const DefaultMaxSessions = 20
 // e.g. `openssl rand -hex 32` (64) comfortably clears it.
 const MinGatewayKeyLen = 32
 
+// MinOperatorKeyLen is the shortest OPERATOR_KEY accepted.
+const MinOperatorKeyLen = 32
+
 // MinSessionIdleTTL is the shortest non-zero SESSION_IDLE_TTL accepted.
 // Below it the sweeper would race ordinary pauses in use.
 const MinSessionIdleTTL = time.Hour
@@ -141,9 +159,10 @@ func Load() (*Config, error) {
 		FFmpegPath:     getEnv("FFMPEG_PATH", "/usr/bin/ffmpeg"),
 	}
 
-	_, cfg.legacyAuthToken = lookupNonEmpty("AUTH_TOKEN")
 	_, cfg.legacyAdminToken = lookupNonEmpty("ADMIN_TOKEN")
-	cfg.GatewayKey, cfg.gatewayKeyErr = loadGatewayKey()
+	cfg.AuthToken, cfg.authTokenErr = loadSecret("AUTH_TOKEN")
+	cfg.GatewayKey, cfg.gatewayKeyErr = loadSecret("GATEWAY_KEY")
+	cfg.OperatorKey, cfg.operatorKeyErr = loadSecret("OPERATOR_KEY")
 
 	var err error
 	if cfg.Port, err = getEnvInt("PORT", 8081); err != nil {
@@ -180,34 +199,32 @@ func Load() (*Config, error) {
 	return cfg, nil
 }
 
-// ErrLegacyAuthToken is returned when the pre-multi-session AUTH_TOKEN
-// variable is still set. The single shared token no longer exists: each
-// session is selected by its own bearer token.
-var ErrLegacyAuthToken = errors.New("AUTH_TOKEN was removed in the multi-session release: " +
-	"each session is now selected by its own bearer token, and GATEWAY_KEY guards the whole HTTP surface. " +
-	"Unset AUTH_TOKEN and follow \"Upgrading from 0.7\" in README.md to migrate an existing /data volume")
+// Personal reports whether AUTH_TOKEN selects the single-session HTTP mode.
+func (c *Config) Personal() bool {
+	return c.Transport == TransportHTTP && c.AuthToken != ""
+}
 
 // ErrLegacyAdminToken is returned when the 0.8 ADMIN_TOKEN variable is
-// still set. Its job — guarding /sessions — is now done by GATEWAY_KEY,
-// which guards every route; ignoring it silently could leave an operator
+// still set. Its job — guarding /sessions — is now done by OPERATOR_KEY,
+// which turns those routes on; ignoring it silently could leave an operator
 // believing a credential is in force that no longer exists.
-var ErrLegacyAdminToken = errors.New("ADMIN_TOKEN was removed in 0.9: GATEWAY_KEY (sent as X-Gateway-Key) " +
-	"now guards every HTTP route, /sessions included. Unset ADMIN_TOKEN and set GATEWAY_KEY; " +
+var ErrLegacyAdminToken = errors.New("ADMIN_TOKEN was removed in 0.9. Unset it and set GATEWAY_KEY, which every " +
+	"tenant request must send as X-Gateway-Key; to keep GET /sessions and DELETE /sessions/{id}, set OPERATOR_KEY; " +
 	"see \"Upgrading from 0.8\" in README.md")
 
-// loadGatewayKey reads GATEWAY_KEY or GATEWAY_KEY_FILE (one trailing
-// newline stripped). Setting both is an error: which one wins would be a
-// guess.
-func loadGatewayKey() (string, error) {
-	key, keySet := lookupNonEmpty("GATEWAY_KEY")
-	path, fileSet := lookupNonEmpty("GATEWAY_KEY_FILE")
+// loadSecret reads name or name_FILE (one trailing newline stripped), e.g.
+// GATEWAY_KEY or GATEWAY_KEY_FILE. Setting both is an error: which one
+// wins would be a guess.
+func loadSecret(name string) (string, error) {
+	key, keySet := lookupNonEmpty(name)
+	path, fileSet := lookupNonEmpty(name + "_FILE")
 	switch {
 	case keySet && fileSet:
-		return "", errors.New("set GATEWAY_KEY or GATEWAY_KEY_FILE, not both")
+		return "", fmt.Errorf("set %s or %s_FILE, not both", name, name)
 	case fileSet:
 		raw, err := os.ReadFile(path)
 		if err != nil {
-			return "", fmt.Errorf("GATEWAY_KEY_FILE: %w", err)
+			return "", fmt.Errorf("%s_FILE: %w", name, err)
 		}
 		return strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r"), nil
 	default:
@@ -216,13 +233,10 @@ func loadGatewayKey() (string, error) {
 }
 
 // Validate enforces invariants that cannot be expressed in the field types.
-// In particular: the removed AUTH_TOKEN is refused by name, and HTTP
+// In particular: the removed ADMIN_TOKEN is refused by name, and HTTP
 // transport rejects the MTLS_* vars outright because no TLS listener exists
 // to honour them.
 func (c *Config) Validate() error {
-	if c.legacyAuthToken {
-		return ErrLegacyAuthToken
-	}
 	if c.legacyAdminToken {
 		return ErrLegacyAdminToken
 	}
@@ -315,11 +329,11 @@ func (c *Config) mtlsVarsSet() []string {
 	return set
 }
 
-// validateHTTPAuth requires a gateway key and rejects the MTLS_* vars,
+// validateHTTPAuth requires AUTH_TOKEN or a gateway key and rejects the MTLS_* vars,
 // which used to look like stronger auth than a bearer token and were in
 // fact weaker.
 //
-// There is no anonymous HTTP mode: without GATEWAY_KEY anyone who can reach
+// There is no anonymous HTTP mode: with neither, anyone who can reach
 // the port could mint sessions by inventing tokens, so the server refuses
 // to start rather than serve that.
 //
@@ -336,18 +350,46 @@ func (c *Config) validateHTTPAuth() error {
 			"TLS in a reverse proxy; bearer tokens are the only auth this server enforces",
 			strings.Join(set, ", "))
 	}
-	if c.gatewayKeyErr != nil {
-		return c.gatewayKeyErr
+	if err := errors.Join(c.authTokenErr, c.gatewayKeyErr); err != nil {
+		return err
+	}
+	if c.Personal() {
+		if c.GatewayKey != "" || c.OperatorKey != "" || c.operatorKeyErr != nil {
+			return errors.New("AUTH_TOKEN serves one personal session and cannot be combined with GATEWAY_KEY " +
+				"or OPERATOR_KEY, which are for hosting many; unset one side")
+		}
+		return nil
 	}
 	if c.GatewayKey == "" {
-		return errors.New("GATEWAY_KEY is required with TRANSPORT=http: every request except /healthz " +
-			"must send it as X-Gateway-Key. Generate one with `openssl rand -hex 32` and set GATEWAY_KEY " +
-			"(or GATEWAY_KEY_FILE pointing at a file holding it)")
+		return errors.New("TRANSPORT=http needs AUTH_TOKEN (one personal session, sent as a bearer token) or " +
+			"GATEWAY_KEY (many sessions, sent as X-Gateway-Key). Generate either with `openssl rand -hex 32`; " +
+			"AUTH_TOKEN_FILE and GATEWAY_KEY_FILE read it from a file")
 	}
 	if len(c.GatewayKey) < MinGatewayKeyLen {
 		// Never echo the value.
 		return fmt.Errorf("GATEWAY_KEY must be at least %d characters, got %d; generate one with `openssl rand -hex 32`",
 			MinGatewayKeyLen, len(c.GatewayKey))
+	}
+	return c.validateOperatorKey()
+}
+
+// validateOperatorKey checks the optional OPERATOR_KEY. It must not equal
+// the gateway key: the point of it is a credential tenants do not hold.
+func (c *Config) validateOperatorKey() error {
+	if c.operatorKeyErr != nil {
+		return c.operatorKeyErr
+	}
+	if c.OperatorKey == "" {
+		return nil
+	}
+	if len(c.OperatorKey) < MinOperatorKeyLen {
+		// Never echo the value.
+		return fmt.Errorf("OPERATOR_KEY must be at least %d characters, got %d; generate one with `openssl rand -hex 32`",
+			MinOperatorKeyLen, len(c.OperatorKey))
+	}
+	if c.OperatorKey == c.GatewayKey {
+		return errors.New("OPERATOR_KEY must differ from GATEWAY_KEY: every tenant request carries the gateway key, " +
+			"so reusing it would protect the operator routes with nothing")
 	}
 	return nil
 }

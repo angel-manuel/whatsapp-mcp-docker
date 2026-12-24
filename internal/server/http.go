@@ -17,9 +17,33 @@ import (
 // GatewayKeyHeader carries the deployment-wide gateway key.
 const GatewayKeyHeader = "X-Gateway-Key"
 
-// NewHandler builds the full HTTP surface. Every route except /healthz
-// first requires X-Gateway-Key to match gatewayKey; only then is the
-// bearer token looked at.
+// secret is a configured credential, kept as its SHA-256: comparing digests
+// in constant time leaks neither its content nor its length.
+type secret struct {
+	set bool
+	sum [sha256.Size]byte
+}
+
+func newSecret(v string) secret {
+	return secret{set: v != "", sum: sha256.Sum256([]byte(v))}
+}
+
+// matches reports whether got is the secret. An unset secret matches nothing.
+func (s secret) matches(got string) bool {
+	sum := sha256.Sum256([]byte(got))
+	return subtle.ConstantTimeCompare(sum[:], s.sum[:]) == 1 && s.set
+}
+
+// matchesBearer reports whether r carries the secret as its bearer token.
+func (s secret) matchesBearer(r *http.Request) bool {
+	token, ok := bearer(r)
+	return ok && s.matches(token)
+}
+
+// NewHandler builds the full HTTP surface.
+//
+// Tenant routes first require X-Gateway-Key to match gatewayKey; only then
+// is the bearer token looked at.
 //
 //   - POST /mcp: the bearer token selects the session. A well-formed token
 //     nobody has used yet implicitly creates a fresh, unpaired session.
@@ -27,46 +51,98 @@ const GatewayKeyHeader = "X-Gateway-Key"
 //     select an existing session; an unknown one is 401. Media routes never
 //     create sessions: a brand-new session has no media to serve and
 //     cannot send any, so creating one there would only burn MAX_SESSIONS.
-//   - GET /sessions, DELETE /sessions/{id}: operator listing and removal.
-//     POST /sessions is gone (410): sessions are implicit.
-//   - /healthz: unauthenticated liveness, with per-status session counts
-//     and never an id.
-func NewHandler(mgr *sessions.Manager, gatewayKey string, log *slog.Logger) http.Handler {
-	h := &handler{mgr: mgr, log: log}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/mcp", h.routeToSession)
-	mux.HandleFunc("/media", h.routeToSession)
-	mux.HandleFunc("/media/", h.routeToSession)
-	mux.HandleFunc("GET /sessions", h.listSessions)
-	mux.HandleFunc("POST /sessions", h.createSessionGone)
-	mux.HandleFunc("DELETE /sessions/{id}", h.deleteSession)
+//
+// Operator routes, GET /sessions and DELETE /sessions/{id}, exist only with
+// an operatorKey and need only "Authorization: Bearer <operatorKey>". That
+// bearer is never read as a session token.
+//
+// /healthz is an unauthenticated liveness probe. It adds per-status session
+// counts, never an id, for a request bearing the operator key.
+func NewHandler(mgr *sessions.Manager, gatewayKey, operatorKey string, log *slog.Logger) http.Handler {
+	h := &handler{mgr: mgr, log: log, operatorKey: newSecret(operatorKey)}
+	tenant := http.NewServeMux()
+	tenant.HandleFunc("/mcp", h.routeToSession)
+	tenant.HandleFunc("/media", h.routeToSession)
+	tenant.HandleFunc("/media/", h.routeToSession)
+	tenant.HandleFunc("/sessions", h.sessionsRemoved)
 
-	gated := requireGatewayKey(gatewayKey, mux)
 	root := http.NewServeMux()
 	root.HandleFunc("/healthz", h.healthz)
-	root.Handle("/", gated)
+	root.Handle("/", gatewayKeyGuard(gatewayKey)(tenant))
+	if h.operatorKey.set {
+		operatorRoutes(root, h.operatorKey, h.listSessions, h.deleteSession)
+	}
 	return root
+}
+
+// operatorRoutes registers the operator API on mux, behind the operator key.
+func operatorRoutes(mux *http.ServeMux, key secret, list, del http.HandlerFunc) {
+	mux.HandleFunc("GET /sessions", requireOperatorKey(key, list))
+	mux.HandleFunc("DELETE /sessions/{id}", requireOperatorKey(key, del))
 }
 
 type handler struct {
 	mgr *sessions.Manager
 	log *slog.Logger
+	// operatorKey is OPERATOR_KEY; unset means there is no operator API.
+	operatorKey secret
 }
 
-// requireGatewayKey answers 401 unless the request carries the gateway
-// key. Both sides are hashed before the constant-time compare so neither
-// the content nor the length of the key leaks through timing.
-func requireGatewayKey(key string, next http.Handler) http.Handler {
-	want := sha256.Sum256([]byte(key))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got := sha256.Sum256([]byte(r.Header.Get(GatewayKeyHeader)))
-		if key == "" || subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
-			writeError(w, http.StatusUnauthorized, "gateway_key",
-				"missing or wrong "+GatewayKeyHeader+" header")
+// requireOperatorKey answers 401 operator_key unless the request bears the
+// operator key.
+func requireOperatorKey(key secret, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !key.matchesBearer(r) {
+			unauthorized(w, "operator_key", "this operator route needs Authorization: Bearer <OPERATOR_KEY>")
 			return
 		}
-		next.ServeHTTP(w, r)
-	})
+		next(w, r)
+	}
+}
+
+// gatewayKeyGuard answers 401 unless the request carries the gateway key.
+func gatewayKeyGuard(key string) func(http.Handler) http.Handler {
+	want := newSecret(key)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !want.matches(r.Header.Get(GatewayKeyHeader)) {
+				writeError(w, http.StatusUnauthorized, "gateway_key",
+					"missing or wrong "+GatewayKeyHeader+" header")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// authTokenGuard answers 401 unless the request bears AUTH_TOKEN. It is the
+// only check in personal mode: there is no other token to tell apart.
+func authTokenGuard(token string) func(http.Handler) http.Handler {
+	want := newSecret(token)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !want.matchesBearer(r) {
+				unauthorized(w, "unauthorized", "missing or wrong bearer token")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// NewPersonalHandler serves one session to requests bearing authToken, with
+// /healthz open as a liveness probe. There is no gateway key, no operator
+// API, and no way to create another session.
+func NewPersonalHandler(session http.Handler, authToken string) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", session)
+	mux.Handle("/media", session)
+	mux.Handle("/media/", session)
+
+	root := http.NewServeMux()
+	root.HandleFunc("/healthz", (&handler{}).healthz)
+	root.Handle("/", authTokenGuard(authToken)(mux))
+	return root
 }
 
 // bearer extracts the token from an "Authorization: Bearer <token>" header.
@@ -90,6 +166,12 @@ func (h *handler) routeToSession(w http.ResponseWriter, r *http.Request) {
 	token, ok := bearer(r)
 	if !ok {
 		unauthorized(w, "unauthorized", "missing bearer token")
+		return
+	}
+	if h.operatorKey.matches(token) {
+		// Never let the operator credential double as a tenant's session
+		// token: that would mint a session keyed by it.
+		unauthorized(w, "invalid_token", "the operator key is not a session token")
 		return
 	}
 	create := r.Method == http.MethodPost && r.URL.Path == "/mcp"
@@ -130,7 +212,14 @@ func (h *handler) listSessions(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": h.mgr.List()})
 }
 
-func (h *handler) createSessionGone(w http.ResponseWriter, _ *http.Request) {
+// sessionsRemoved answers /sessions for a request that did not reach the
+// operator API: 410 for the old POST, and a plain 404 for the rest, which is
+// also what hides the API when no operator key is configured.
+func (h *handler) sessionsRemoved(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.NotFound(w, r)
+		return
+	}
 	writeError(w, http.StatusGone, "gone",
 		"POST /sessions was removed in 0.9: sessions are created implicitly by the first POST /mcp "+
 			"with a new bearer token. See \"Upgrading from 0.8\" in README.md")
@@ -155,11 +244,15 @@ func (h *handler) internalError(w http.ResponseWriter, event string, err error) 
 
 // healthz reports process liveness. It is 200 whenever the server is up:
 // with many sessions, one phone going offline must not mark the whole
-// container unhealthy. Per-status counts are included for monitoring; ids
-// are not, because this is the one route outside the gateway key.
+// container unhealthy. Per-status counts say how many tenants this gateway
+// hosts, so only a request bearing the operator key sees them.
 func (h *handler) healthz(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !h.operatorKey.matchesBearer(r) {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
 		return
 	}
 	counts := map[sessions.Status]int{}

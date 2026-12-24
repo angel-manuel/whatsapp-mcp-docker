@@ -75,6 +75,10 @@ type Config struct {
 	// Open returns, and events arriving in that window reach EventHook while
 	// the caller is still assembling its dependencies.
 	DeferConnect bool
+	// DirLocked says the caller already holds the flock on {DataDir}/.lock,
+	// so Open must not take it again. Personal mode needs it: there the
+	// session lives at the volume root, whose lock the server holds.
+	DirLocked bool
 }
 
 // Client owns the whatsmeow client, the sqlstore container, and the lifecycle
@@ -354,6 +358,9 @@ func (c *Client) closeContainer(container *sqlstore.Container) {
 // advisory lock named after the session's schema for Postgres.
 func acquireSessionLock(ctx context.Context, cfg Config) (func() error, error) {
 	if cfg.DB == nil {
+		if cfg.DirLocked {
+			return func() error { return nil }, nil
+		}
 		lock, err := acquireLock(filepath.Join(cfg.DataDir, ".lock"))
 		if err != nil {
 			return nil, err
