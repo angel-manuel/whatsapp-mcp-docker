@@ -267,7 +267,13 @@ func TestManager_ResolveCreatesLazily(t *testing.T) {
 	if h.create(other) == id {
 		t.Fatal("two tokens share a session")
 	}
-	if _, _, err := h.mgr.Resolve(ctx, "x"+tok[1:], false); !errors.Is(err, ErrUnknownToken) {
+	// Change the first character; a fixed "x" would leave the token
+	// unchanged whenever it already started with one (1 run in 64).
+	first := "x"
+	if tok[0] == 'x' {
+		first = "y"
+	}
+	if _, _, err := h.mgr.Resolve(ctx, first+tok[1:], false); !errors.Is(err, ErrUnknownToken) {
 		t.Errorf("a mutated token: err = %v, want ErrUnknownToken", err)
 	}
 }
