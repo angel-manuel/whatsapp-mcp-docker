@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.10.2](https://github.com/angel-manuel/whatsapp-mcp-docker/compare/v0.10.1...v0.10.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cache:** keep a time for synced chats with no stored rows ([bf18aa3](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/bf18aa341d7d84d6a67b8230cfb5cf394d300576))
+* **mcptools:** read the chat preview from the newest stored message ([9b4485f](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/9b4485f52a52e7ffe32b88382114defe25c4f1fe))
+* **mcptools:** read the chat preview from the newest stored message ([6551b6a](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/6551b6a7e628695f80ba1dfaead1236c315ea3e2))
+
 ## [0.10.1](https://github.com/angel-manuel/whatsapp-mcp-docker/compare/v0.10.0...v0.10.1) (2026-12-25)
 
 
