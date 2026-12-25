@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.10.1](https://github.com/angel-manuel/whatsapp-mcp-docker/compare/v0.10.0...v0.10.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cache:** copy contacts from whatsmeow's store ([6a890ea](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/6a890ea3f0c460173dbff1a3d9291864e40d3ab4))
+* **cache:** copy contacts from whatsmeow's store ([7dce9c6](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/7dce9c6ef7e373bc93a0f99be20b1c624cfa0fdd))
+* **deps:** bump github.com/mark3labs/mcp-go ([c7f6b6c](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/c7f6b6c341164585f514f4a19dae71d27531ccab))
+* **deps:** bump github.com/mark3labs/mcp-go from 1.9.0 to 1.10.0 in the go-dependencies group ([7126615](https://github.com/angel-manuel/whatsapp-mcp-docker/commit/712661595c06efb5c7109bf5e8418de3b861f51f))
+
 ## [0.10.0](https://github.com/angel-manuel/whatsapp-mcp-docker/compare/v0.9.0...v0.10.0) (2026-12-24)
 
 
