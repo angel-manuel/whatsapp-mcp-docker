@@ -1156,3 +1156,72 @@ func TestHandleEvent_GroupInfoDoesNotAdvanceChat(t *testing.T) {
 		t.Errorf("name = %q, want Renamed", name)
 	}
 }
+
+func TestHandleEvent_HistorySync_NoStoredRowFallsBackToConversationTime(t *testing.T) {
+	stub := func(id string, ts uint64) *waHistorySync.HistorySyncMsg {
+		return &waHistorySync.HistorySyncMsg{Message: &waWeb.WebMessageInfo{
+			Key:              &waCommon.MessageKey{ID: proto.String(id)},
+			MessageTimestamp: proto.Uint64(ts),
+			MessageStubType:  waWeb.WebMessageInfo_GROUP_CREATE.Enum(),
+		}}
+	}
+	text := func(id string, ts uint64) *waHistorySync.HistorySyncMsg {
+		return &waHistorySync.HistorySyncMsg{Message: &waWeb.WebMessageInfo{
+			Key:              &waCommon.MessageKey{ID: proto.String(id)},
+			MessageTimestamp: proto.Uint64(ts),
+			Message:          &waE2E.Message{Conversation: proto.String("kept")},
+		}}
+	}
+	cases := []struct {
+		name   string
+		conv   *waHistorySync.Conversation
+		wantTS int64
+	}{
+		{
+			name: "conversation timestamp only",
+			conv: &waHistorySync.Conversation{
+				Messages:              []*waHistorySync.HistorySyncMsg{stub("wamid.STUB", 1_700_000_100)},
+				ConversationTimestamp: proto.Uint64(1_700_000_400),
+			},
+			wantTS: 1_700_000_400,
+		},
+		{
+			name: "last message timestamp preferred",
+			conv: &waHistorySync.Conversation{
+				Messages:              []*waHistorySync.HistorySyncMsg{stub("wamid.STUB", 1_700_000_100)},
+				LastMsgTimestamp:      proto.Uint64(1_700_000_300),
+				ConversationTimestamp: proto.Uint64(1_700_000_400),
+			},
+			wantTS: 1_700_000_300,
+		},
+		{
+			name: "no entries at all",
+			conv: &waHistorySync.Conversation{
+				ConversationTimestamp: proto.Uint64(1_700_000_400),
+			},
+			wantTS: 1_700_000_400,
+		},
+		{
+			name: "stored row wins over conversation time",
+			conv: &waHistorySync.Conversation{
+				Messages:              []*waHistorySync.HistorySyncMsg{text("wamid.TEXT", 1_700_000_000)},
+				LastMsgTimestamp:      proto.Uint64(1_700_000_300),
+				ConversationTimestamp: proto.Uint64(1_700_000_400),
+			},
+			wantTS: 1_700_000_000,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ingest, store := newTestIngestor(t)
+			chat := mustParseJID(t, "1234567890@s.whatsapp.net")
+			tc.conv.ID = proto.String(chat.String())
+			ingest.HandleEvent(&events.HistorySync{Data: &waHistorySync.HistorySync{
+				Conversations: []*waHistorySync.Conversation{tc.conv},
+			}})
+			if got := chatLastTS(t, store, chat.String()); got != tc.wantTS {
+				t.Errorf("last_message_ts = %d, want %d", got, tc.wantTS)
+			}
+		})
+	}
+}

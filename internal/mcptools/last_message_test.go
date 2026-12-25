@@ -217,3 +217,63 @@ func TestSingleChatTools_PreviewFromNewestStoredMessage(t *testing.T) {
 	}
 	wantPreview(t, "get_contact_chats", chats[jidFrank], "f-b", "second", jidSelf, at(14, 0))
 }
+
+func TestListConversations_MergedKeepsNameOfMessagelessMember(t *testing.T) {
+	t.Parallel()
+	const (
+		pn  = "4441@s.whatsapp.net"
+		lid = "4441@lid"
+	)
+	for _, tc := range []struct {
+		name  string
+		lidTS time.Time
+	}{
+		{"same second", at(16, 0)},
+		{"named member newer", at(17, 0)},
+		{"named member older", at(15, 0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := newServerAndClientWithExtras(t, func(s *cache.Store) {
+				ctx := context.Background()
+				// Only the LID side carries a title, and it has no messages;
+				// no contact row exists to fill the name in either.
+				for _, ch := range []cache.Chat{
+					{JID: pn, LastMessageTS: at(16, 0)},
+					{JID: lid, Name: "Ivy", LastMessageTS: tc.lidTS},
+				} {
+					if err := s.UpsertChat(ctx, ch); err != nil {
+						t.Fatalf("seed chat: %v", err)
+					}
+				}
+				if err := s.UpsertJIDAlias(ctx, lid, pn); err != nil {
+					t.Fatalf("seed alias: %v", err)
+				}
+				if err := s.InsertMessage(ctx, cache.Message{ID: "i-1", ChatJID: pn, SenderJID: pn,
+					Timestamp: at(16, 0), Kind: cache.KindText, Body: "hi"}); err != nil {
+					t.Fatalf("seed message: %v", err)
+				}
+			})
+			ivy := conversationsByJID(t, callTool(t, c, "list_conversations", map[string]any{"limit": 50}))[pn]
+			if ivy["name"] != "Ivy" {
+				t.Errorf("name = %v, want Ivy", ivy["name"])
+			}
+			wantPreview(t, "ivy", ivy, "i-1", "hi", pn, at(16, 0))
+		})
+	}
+}
+
+func TestListMessages_SameSecondOrderMatchesPreview(t *testing.T) {
+	t.Parallel()
+	c := newServerAndClientWithExtras(t, func(s *cache.Store) { seedStalePreviews(t, s) })
+
+	out := callTool(t, c, "list_messages", map[string]any{"chat_jid": jidFrank})
+	msgs, ok := out["messages"].([]any)
+	if !ok || len(msgs) != 2 {
+		t.Fatalf("messages = %v, want 2", out["messages"])
+	}
+	preview := callTool(t, c, "get_chat", map[string]any{"chat_jid": jidFrank})
+	if first := msgs[0].(map[string]any)["id"]; first != preview["last_message_id"] {
+		t.Errorf("list_messages first id = %v, preview id = %v", first, preview["last_message_id"])
+	}
+}

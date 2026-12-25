@@ -197,9 +197,15 @@ func handleListConversations(ctx context.Context, store *cache.Store, in listCon
 		// newer row takes over, so a same-second tie keeps the first (lowest
 		// JID) member.
 		if g.winner.jid == "" || beatsWinner(r, g.winner) {
+			// Keep the previous winner's title when the new one has none:
+			// the named member may be the one with no stored messages.
+			prevName := g.winner.name
 			g.winner = r
-		} else if r.ts == g.winner.ts && g.winner.name == "" && r.name != "" {
-			// Tie on ts: prefer a member that actually carries a name.
+			if g.winner.name == "" {
+				g.winner.name = prevName
+			}
+		} else if g.winner.name == "" && r.name != "" {
+			// The winner is untitled: borrow any member's title.
 			g.winner.name = r.name
 		}
 	}

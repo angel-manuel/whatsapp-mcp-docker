@@ -116,7 +116,12 @@ a group-info change leaves it alone. The chat tools don't depend on it for a
 chat that has messages: the last-message preview, `last_message_time` and
 the `last_active` order all come from the newest stored message (highest
 `ts`, largest id on a same-second tie). The column is only a fallback for
-chats with no stored messages, such as a group joined but never synced.
+chats with no stored messages, such as a group joined but never synced. For
+those, history sync writes the time WhatsApp reports for the conversation
+(`lastMsgTimestamp`, else `conversationTimestamp`), so they still sort by
+real activity. Each history-sync event logs how many entries were stored and
+why the rest were skipped (`cache.history_sync`; counts only, no chat ids or
+content).
 
 Media envelopes additionally persist `media_direct_path` (migration `004`),
 which is what `download_media` needs to re-request the CDN object after the
