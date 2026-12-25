@@ -91,11 +91,8 @@ func handleGetDirectChatByContact(ctx context.Context, store *cache.Store, in ge
 		hasMessage                            int
 	)
 	query := `
-SELECT c.jid, c.name, c.is_group, c.chat_type, c.last_message_ts,
-       COALESCE(m.body, ''), COALESCE(m.id, ''), COALESCE(m.sender_jid, ''),
-       COALESCE(m.is_from_me, 0), CASE WHEN m.id IS NULL THEN 0 ELSE 1 END
-FROM chats c
-LEFT JOIN messages m ON m.chat_jid = c.jid AND m.ts = c.last_message_ts
+SELECT c.jid, c.name, c.is_group, c.chat_type, ` + lastMessageColumns + `
+FROM chats c` + lastMessageJoin + `
 WHERE c.is_group = 0 AND c.jid = ?`
 	err := store.DB().QueryRowContext(ctx, query, input).Scan(
 		&jid, &name, &isGroup, &chatType, &ts, &body, &id, &sender, &isFromMe, &hasMessage,
@@ -104,11 +101,8 @@ WHERE c.is_group = 0 AND c.jid = ?`
 		// Try LIKE fallback — caller gave a bare number or partial JID.
 		likeQuery := strings.ReplaceAll(strings.ReplaceAll(input, "%", `\%`), "_", `\_`)
 		err = store.DB().QueryRowContext(ctx, `
-SELECT c.jid, c.name, c.is_group, c.chat_type, c.last_message_ts,
-       COALESCE(m.body, ''), COALESCE(m.id, ''), COALESCE(m.sender_jid, ''),
-       COALESCE(m.is_from_me, 0), CASE WHEN m.id IS NULL THEN 0 ELSE 1 END
-FROM chats c
-LEFT JOIN messages m ON m.chat_jid = c.jid AND m.ts = c.last_message_ts
+SELECT c.jid, c.name, c.is_group, c.chat_type, `+lastMessageColumns+`
+FROM chats c`+lastMessageJoin+`
 WHERE c.is_group = 0 AND c.jid LIKE ? ESCAPE '\'
 ORDER BY c.jid ASC
 LIMIT 1`, "%"+likeQuery+"%").Scan(

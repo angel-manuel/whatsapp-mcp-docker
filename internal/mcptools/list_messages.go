@@ -204,7 +204,7 @@ SELECT m.id, m.chat_jid, c.name, m.sender_jid, m.body, m.ts, m.is_from_me,
        %s
 %s
 %s
-ORDER BY m.ts DESC, m.id ASC
+ORDER BY m.ts DESC, m.id DESC
 LIMIT ? OFFSET ?`, messageSenderNameColumns, fromClause, whereSQL)
 	params = append(params, limit, offset)
 

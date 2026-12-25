@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/proto/waHistorySync"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -211,23 +212,27 @@ func (i *Ingestor) handleMessage(ctx context.Context, evt *events.Message) {
 		return
 	}
 
-	if err := i.store.UpsertChat(ctx, Chat{
-		JID:           chatJID,
-		IsGroup:       evt.Info.IsGroup,
-		LastMessageTS: ts,
-	}); err != nil {
-		i.logger.Warn("cache: upsert chat", slog.String("chat_jid", chatJID), slog.String("err", err.Error()))
-	}
-
 	i.recordSenderIdentity(ctx, evt)
 
+	// The chat's activity time advances only when a message row is actually
+	// stored. An envelope kind we don't surface (nil row) still makes sure the
+	// chat row exists, but must not move it up the list: list_chats would then
+	// sort it by a message it cannot show.
+	chat := Chat{JID: chatJID, IsGroup: evt.Info.IsGroup}
 	msg := buildMessageRow(chatJID, senderJID, evt.Info.ID, evt.Info.PushName, ts, evt.Info.IsFromMe, evt.Message)
+	if msg != nil {
+		if err := i.store.InsertMessage(ctx, *msg); err != nil {
+			i.logger.Warn("cache: insert message",
+				slog.String("chat_jid", chatJID), slog.String("message_id", evt.Info.ID), slog.String("err", err.Error()))
+		} else {
+			chat.LastMessageTS = ts
+		}
+	}
+	if err := i.store.UpsertChat(ctx, chat); err != nil {
+		i.logger.Warn("cache: upsert chat", slog.String("chat_jid", chatJID), slog.String("err", err.Error()))
+	}
 	if msg == nil {
 		return
-	}
-	if err := i.store.InsertMessage(ctx, *msg); err != nil {
-		i.logger.Warn("cache: insert message",
-			slog.String("chat_jid", chatJID), slog.String("message_id", evt.Info.ID), slog.String("err", err.Error()))
 	}
 
 	i.persistPollCreation(ctx, chatJID, senderJID, evt.Info.ID, ts, evt.Info.IsFromMe, evt.Message)
@@ -380,6 +385,8 @@ func (i *Ingestor) handleHistorySync(ctx context.Context, evt *events.HistorySyn
 		return
 	}
 	i.ingestHistoryPushNames(ctx, evt.Data.GetPushnames())
+	var skipped historySkipCounts
+	defer func() { skipped.log(i.logger, evt.Data.GetSyncType().String()) }()
 	for _, conv := range evt.Data.GetConversations() {
 		if conv == nil || conv.GetID() == "" {
 			continue
@@ -394,15 +401,22 @@ func (i *Ingestor) handleHistorySync(ctx context.Context, evt *events.HistorySyn
 		var latestTS time.Time
 		for _, wm := range conv.GetMessages() {
 			if wm == nil || wm.GetMessage() == nil {
+				skipped.empty++
 				continue
 			}
 			web := wm.GetMessage()
 			rowTS := time.Unix(int64(web.GetMessageTimestamp()), 0) //nolint:gosec // whatsapp server timestamp, bounded
-			if rowTS.After(latestTS) {
-				latestTS = rowTS
-			}
 			key := web.GetKey()
-			if key == nil || key.GetID() == "" || web.GetMessage() == nil {
+			if key == nil || key.GetID() == "" {
+				skipped.noKey++
+				continue
+			}
+			if web.GetMessage() == nil {
+				if web.GetMessageStubType() != 0 {
+					skipped.stub++
+				} else {
+					skipped.noContent++
+				}
 				continue
 			}
 			var senderJID string
@@ -422,9 +436,19 @@ func (i *Ingestor) handleHistorySync(ctx context.Context, evt *events.HistorySyn
 			// below regardless.
 			if row := buildMessageRow(chatJIDStr, senderJID, key.GetID(), web.GetPushName(), rowTS, key.GetFromMe(), web.GetMessage()); row != nil {
 				if err := i.store.InsertMessage(ctx, *row); err != nil {
+					skipped.insertError++
 					i.logger.Warn("cache: history insert message",
 						slog.String("chat_jid", chatJIDStr), slog.String("message_id", key.GetID()), slog.String("err", err.Error()))
+				} else {
+					skipped.stored++
+					if rowTS.After(latestTS) {
+						// Only stored rows count toward the chat's activity
+						// time, as on the live path.
+						latestTS = rowTS
+					}
 				}
+			} else {
+				skipped.unsupported++
 			}
 			// Both of these are independent of the row above: a poll's ballot
 			// and a message's reactions are worth keeping even for an
@@ -433,6 +457,13 @@ func (i *Ingestor) handleHistorySync(ctx context.Context, evt *events.HistorySyn
 			i.ingestHistoryReactions(ctx, chatJIDStr, key.GetID(), rowTS, web.GetReactions())
 		}
 
+		// With no stored row, fall back to the time WhatsApp reports for the
+		// conversation. The column is only read for chats with no stored
+		// messages (see mcptools.chatActivityTS), so this places them in the
+		// list without ever outranking a real message.
+		if latestTS.IsZero() {
+			latestTS = historyConversationTS(conv)
+		}
 		chat := Chat{JID: chatJIDStr, IsGroup: chatJID.Server == types.GroupServer, LastMessageTS: latestTS}
 		if name := conv.GetName(); name != "" {
 			chat.Name = name
@@ -446,6 +477,47 @@ func (i *Ingestor) handleHistorySync(ctx context.Context, evt *events.HistorySyn
 			i.logger.Warn("cache: history upsert chat", slog.String("chat_jid", chatJIDStr), slog.String("err", err.Error()))
 		}
 	}
+}
+
+// historyConversationTS is the activity time WhatsApp sends for a synced
+// conversation: the last message's time, or the conversation's own sort time
+// when that is missing. Zero when neither is set.
+func historyConversationTS(conv *waHistorySync.Conversation) time.Time {
+	ts := conv.GetLastMsgTimestamp()
+	if ts == 0 {
+		ts = conv.GetConversationTimestamp()
+	}
+	if ts == 0 {
+		return time.Time{}
+	}
+	return time.Unix(int64(ts), 0) //nolint:gosec // whatsapp server timestamp, bounded
+}
+
+// historySkipCounts tallies, for one HistorySync event, how many entries were
+// stored and why the rest were not. It is logged without chat ids or message
+// content, to tell "WhatsApp sent nothing we store" from "we dropped content".
+type historySkipCounts struct {
+	stored      int
+	empty       int // no WebMessageInfo
+	noKey       int // missing message key or id
+	stub        int // system notice (MessageStubType) with no Message
+	noContent   int // no Message and no stub type
+	unsupported int // a Message of a kind we don't surface
+	insertError int
+}
+
+func (c historySkipCounts) log(logger *slog.Logger, syncType string) {
+	logger.Info("cache: history sync ingested",
+		slog.String("event_type", "cache.history_sync"),
+		slog.String("sync_type", syncType),
+		slog.Int("stored", c.stored),
+		slog.Int("skipped_empty", c.empty),
+		slog.Int("skipped_no_key", c.noKey),
+		slog.Int("skipped_stub", c.stub),
+		slog.Int("skipped_no_content", c.noContent),
+		slog.Int("skipped_unsupported", c.unsupported),
+		slog.Int("insert_errors", c.insertError),
+	)
 }
 
 // ingestHistoryReactions persists the reactions history sync attaches to a
@@ -536,12 +608,11 @@ func (i *Ingestor) handleGroupInfo(ctx context.Context, evt *events.GroupInfo) {
 	if evt == nil {
 		return
 	}
+	// A group-info change (subject, settings, participants) stores no
+	// message, so it leaves the chat's activity time alone.
 	chat := Chat{JID: evt.JID.String(), IsGroup: true}
 	if evt.Name != nil {
 		chat.Name = evt.Name.Name
-	}
-	if !evt.Timestamp.IsZero() {
-		chat.LastMessageTS = evt.Timestamp
 	}
 	if err := i.store.UpsertChat(ctx, chat); err != nil {
 		i.logger.Warn("cache: group info event", slog.String("jid", evt.JID.String()), slog.String("err", err.Error()))

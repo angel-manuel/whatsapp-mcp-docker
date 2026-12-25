@@ -105,18 +105,21 @@ type chatRow struct {
 	ts         int64
 	unread     int
 	hasMessage bool
-	body       string
-	id         string
-	sender     string
-	isFromMe   bool
+	// hasStored reports that the chat has a stored message, independent of
+	// include_last_message: it decides the merge winner either way.
+	hasStored bool
+	body      string
+	id        string
+	sender    string
+	isFromMe  bool
 	// contactName is the chat's resolved contact display name ("" when none),
 	// used to label untitled direct chats whose chats.name is empty.
 	contactName string
 }
 
 // conversationGroup accumulates every chat row that shares a canonical
-// identity (phone JID). The winner — the member with the greatest
-// last_message_ts — supplies the name and last-message preview.
+// identity (phone JID). The winner — the member with the newest stored
+// message — supplies the name and last-message preview.
 type conversationGroup struct {
 	canonical string
 	winner    chatRow
@@ -187,13 +190,22 @@ func handleListConversations(ctx context.Context, store *cache.Store, in listCon
 		if g.contactName == "" && r.contactName != "" {
 			g.contactName = r.contactName
 		}
-		// The query orders by last_message_ts DESC, so the first row seen for
-		// a group is its newest; only overwrite the winner if a later row is
-		// strictly newer (defensive — keeps the merge order-independent).
-		if g.winner.jid == "" || r.ts > g.winner.ts {
+		// The query orders by activity time DESC, so the first row seen for a
+		// group is usually its newest. A member with a stored message always
+		// beats one without — the latter's time is only a fallback and must
+		// not hide the other side's preview — and otherwise only a strictly
+		// newer row takes over, so a same-second tie keeps the first (lowest
+		// JID) member.
+		if g.winner.jid == "" || beatsWinner(r, g.winner) {
+			// Keep the previous winner's title when the new one has none:
+			// the named member may be the one with no stored messages.
+			prevName := g.winner.name
 			g.winner = r
-		} else if r.ts == g.winner.ts && g.winner.name == "" && r.name != "" {
-			// Tie on ts: prefer a member that actually carries a name.
+			if g.winner.name == "" {
+				g.winner.name = prevName
+			}
+		} else if g.winner.name == "" && r.name != "" {
+			// The winner is untitled: borrow any member's title.
 			g.winner.name = r.name
 		}
 	}
@@ -222,6 +234,15 @@ func handleListConversations(ctx context.Context, store *cache.Store, in listCon
 	conversations = paginate(conversations, offset, limit)
 
 	return listConversationsOutput{Conversations: conversations}, nil
+}
+
+// beatsWinner reports whether r should replace w as a conversation group's
+// preview source: stored messages first, then the newer activity time.
+func beatsWinner(r, w chatRow) bool {
+	if r.hasStored != w.hasStored {
+		return r.hasStored
+	}
+	return r.ts > w.ts
 }
 
 // loadAliasMaps reads jid_aliases once and returns (canonicalOf, identitiesOf).
@@ -279,28 +300,12 @@ func loadConversationChats(ctx context.Context, store *cache.Store, include bool
 		params = append(params, *chatType)
 	}
 
-	var query string
-	if include {
-		query = fmt.Sprintf(`
-SELECT c.jid, c.name, c.is_group, c.chat_type, c.last_message_ts, c.unread_count,
-       COALESCE(m.body, ''), COALESCE(m.id, ''), COALESCE(m.sender_jid, ''),
-       COALESCE(m.is_from_me, 0), CASE WHEN m.id IS NULL THEN 0 ELSE 1 END,
+	query := fmt.Sprintf(`
+SELECT c.jid, c.name, c.is_group, c.chat_type, c.unread_count, `+lastMessageColumns+`,
        `+chatContactNameColumns+`
-FROM chats c
-LEFT JOIN messages m
-       ON m.chat_jid = c.jid
-      AND m.ts = c.last_message_ts`+chatContactJoins+`
+FROM chats c`+lastMessageJoin+chatContactJoins+`
 %s
-ORDER BY c.last_message_ts DESC, c.jid ASC`, where)
-	} else {
-		query = fmt.Sprintf(`
-SELECT c.jid, c.name, c.is_group, c.chat_type, c.last_message_ts, c.unread_count,
-       '', '', '', 0, 0,
-       `+chatContactNameColumns+`
-FROM chats c`+chatContactJoins+`
-%s
-ORDER BY c.last_message_ts DESC, c.jid ASC`, where)
-	}
+ORDER BY `+chatActivityTS+` DESC, c.jid ASC`, where)
 
 	rows, err := store.DB().QueryContext(ctx, query, params...)
 	if err != nil {
@@ -316,14 +321,15 @@ ORDER BY c.last_message_ts DESC, c.jid ASC`, where)
 			hasMessage        int
 			contact           cache.ContactRow
 		)
-		if err := rows.Scan(&r.jid, &r.name, &isGroup, &r.chatType, &r.ts, &r.unread,
+		if err := rows.Scan(&r.jid, &r.name, &isGroup, &r.chatType, &r.unread, &r.ts,
 			&r.body, &r.id, &r.sender, &isFromMe, &hasMessage,
 			&contact.PushName, &contact.BusinessName, &contact.FirstName, &contact.FullName, &contact.Nickname); err != nil {
 			return nil, err
 		}
 		r.isGroup = isGroup != 0
 		r.isFromMe = isFromMe != 0
-		r.hasMessage = include && hasMessage == 1
+		r.hasStored = hasMessage == 1
+		r.hasMessage = include && r.hasStored
 		r.contactName = resolveSenderName(contact)
 		out = append(out, r)
 	}
