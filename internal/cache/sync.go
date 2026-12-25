@@ -40,6 +40,7 @@ const (
 	stageGroups      = "groups"
 	stageNewsletters = "newsletters"
 	stageAppState    = "app_state"
+	stageContacts    = "contacts"
 )
 
 // Stage is a single phase of a sync run.
@@ -73,6 +74,7 @@ type SyncWAClient interface {
 	GetJoinedGroups(ctx context.Context) ([]*types.GroupInfo, error)
 	GetSubscribedNewsletters(ctx context.Context) ([]*types.NewsletterMetadata, error)
 	FetchAppState(ctx context.Context, name appstate.WAPatchName, fullSync, onlyIfNotSynced bool) error
+	GetAllContacts(ctx context.Context) (map[types.JID]types.ContactInfo, error)
 }
 
 // SyncOrchestrator drives a one-at-a-time reconciliation of the local cache
@@ -133,6 +135,7 @@ func (o *SyncOrchestrator) Start(wa SyncWAClient) (SyncReport, bool, error) {
 			{Name: stageGroups, Status: StageStatusPending},
 			{Name: stageNewsletters, Status: StageStatusPending},
 			{Name: stageAppState, Status: StageStatusPending},
+			{Name: stageContacts, Status: StageStatusPending},
 		},
 	}
 	o.running = true
@@ -161,6 +164,9 @@ func (o *SyncOrchestrator) run(wa SyncWAClient) {
 	o.runStage(ctx, 0, func(s *Stage) error { return o.runGroups(ctx, wa, s) })
 	o.runStage(ctx, 1, func(s *Stage) error { return o.runNewsletters(ctx, wa, s) })
 	o.runStage(ctx, 2, func(s *Stage) error { return o.runAppState(ctx, wa, s) })
+	// After app_state, so names that stage just wrote to whatsmeow's store
+	// are copied too.
+	o.runStage(ctx, 3, func(s *Stage) error { return o.runContacts(ctx, wa, s) })
 
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -329,6 +335,20 @@ func (o *SyncOrchestrator) runAppState(ctx context.Context, wa SyncWAClient, sta
 	}
 	if len(failed) == len(patches) {
 		return fmt.Errorf("all app_state patches failed: %s", strings.Join(failed, "; "))
+	}
+	return nil
+}
+
+// runContacts copies whatsmeow's stored contacts (address book names and
+// push names) into the cache. whatsmeow fills that store on a full
+// app-state sync and from history sync without emitting a per-contact
+// event, so the event-driven ingestor alone never sees them. Items is the
+// number of contacts written.
+func (o *SyncOrchestrator) runContacts(ctx context.Context, wa SyncWAClient, stage *Stage) error {
+	n, err := o.store.ImportContacts(ctx, wa)
+	stage.Items = n
+	if err != nil {
+		return fmt.Errorf("import contacts: %w", err)
 	}
 	return nil
 }

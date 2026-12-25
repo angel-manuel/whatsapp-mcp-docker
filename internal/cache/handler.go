@@ -44,6 +44,12 @@ type Ingestor struct {
 	// votes are counted as unreadable rather than ingested.
 	pollDecrypter atomic.Pointer[PollDecrypter]
 
+	// contactSource is whatsmeow's own contact store, installed after
+	// construction for the same reason as pollDecrypter. contactsImported
+	// records that one copy from it succeeded in this process.
+	contactSource    atomic.Pointer[ContactSource]
+	contactsImported atomic.Bool
+
 	// Per-app-state-event counters used by the cache_sync orchestrator's
 	// app_state stage to estimate items processed per FetchAppState patch.
 	// Bumped inside the matching handlers; concurrent live events also bump
@@ -137,6 +143,14 @@ func (i *Ingestor) HandleEvent(evt any) {
 		i.handleStar(ctx, v)
 	case *events.Presence:
 		i.handlePresence(ctx, v)
+	// The two below are triggers, not data: they copy whatsmeow's contact
+	// store into the cache but do not count as a freshness heartbeat.
+	case *events.Connected:
+		i.handleConnected(ctx)
+		recognized = false
+	case *events.AppStateSyncComplete:
+		i.handleAppStateSyncComplete(ctx, v)
+		recognized = false
 	default:
 		recognized = false
 	}
@@ -365,6 +379,7 @@ func (i *Ingestor) handleHistorySync(ctx context.Context, evt *events.HistorySyn
 	if evt == nil || evt.Data == nil {
 		return
 	}
+	i.ingestHistoryPushNames(ctx, evt.Data.GetPushnames())
 	for _, conv := range evt.Data.GetConversations() {
 		if conv == nil || conv.GetID() == "" {
 			continue

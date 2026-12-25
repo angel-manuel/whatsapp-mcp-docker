@@ -170,6 +170,10 @@ func Open(id, dir string, opts Options) (_ *Session, err error) {
 	// ingestor needs a way back into whatsmeow to read them. A vote that
 	// lands before the decrypter does is lost for good — hence DeferConnect.
 	ingestor.SetPollDecrypter(s.wa)
+	// whatsmeow keeps the address book and history-sync push names in its
+	// own store without emitting per-contact events; the ingestor copies
+	// them from there on connect and after the initial app-state sync.
+	ingestor.SetContactSource(s.wa)
 
 	// Media blobs: downloaded by download_media, uploaded by POST /media
 	// for the send tools to reference, and served by GET /media/{sha256}.

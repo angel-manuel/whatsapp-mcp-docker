@@ -55,7 +55,7 @@ These read from the local SQLite cache; whatsmeow itself isn't called.
 | Send read receipts                           | `mark_read`           | `MarkRead` (also clears the chat's cached unread flag)        |
 | Start a pair flow                            | `pairing_start`       | `StartPairing`, `PairPhone`                                   |
 | Poll an in-progress pair flow                | `pairing_complete`    | `PairWaitNext` / `PairLatest`                                 |
-| Reconcile the cache against the server       | `cache_sync`          | `GetJoinedGroups`, `GetSubscribedNewsletters`, `FetchAppState` |
+| Reconcile the cache against the server       | `cache_sync`          | `GetJoinedGroups`, `GetSubscribedNewsletters`, `FetchAppState`, `Store.Contacts.GetAllContacts` |
 | Close this session (unlink + delete its data) | `session_close`      | `Logout` (best-effort, when connected), then the same wipe as `DELETE /sessions/{id}`. HTTP mode only; destructive, requires `confirm:true` |
 
 `set_status_message`, `send_presence`, `send_chat_presence`,
@@ -234,7 +234,7 @@ is genuinely uncalled.
 | whatsmeow                                          | Notes                                                                  |
 | -------------------------------------------------- | ---------------------------------------------------------------------- |
 | `BuildHistorySyncRequest` + `SendPeerMessage`      | peer-driven backfill from your phone — useful for extending known-chat history backward. Whatsmeow can't bootstrap an empty cache via this path. |
-| `FetchAppState`                                    | ✅ already called by `cache_sync`'s `app_state` stage (`internal/cache/sync.go`) for the regular / regular-low / regular-high / critical-unblock-low patches. The resulting events are ingested; the `CriticalBlock` patch is skipped (blocklist is not cached). |
+| `FetchAppState`                                    | ✅ already called by `cache_sync`'s `app_state` stage (`internal/cache/sync.go`) for the regular / regular-low / regular-high / critical-unblock-low patches. The resulting events are ingested; the `CriticalBlock` patch is skipped (blocklist is not cached). A full sync writes the address book to whatsmeow's store without `events.Contact`, so `cache_sync`'s `contacts` stage, the first `Connected` event, and `AppStateSyncComplete` for `critical_unblock_low` copy `Store.Contacts.GetAllContacts` into the cache (`internal/cache/contacts.go`). |
 | `SendAppState`                                     | advanced; mirror local state to the WhatsApp server (e.g. mark a chat read across devices). |
 
 ### Lifecycle / connection
