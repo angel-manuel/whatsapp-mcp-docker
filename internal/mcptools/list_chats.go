@@ -21,7 +21,7 @@ var listChatsInputSchema = json.RawMessage(`{
     "limit":                {"type": "integer", "minimum": 1, "maximum": 200, "default": 20},
     "page":                 {"type": "integer", "minimum": 0, "default": 0, "description": "0-based page index."},
     "include_last_message": {"type": "boolean", "default": true},
-    "sort_by":              {"type": "string", "enum": ["last_active","name"], "default": "last_active", "description": "Result ordering. Default 'last_active' => most-recently-active-first (last_message_ts DESC); 'name' => A-Z by title (untitled chats last)."},
+    "sort_by":              {"type": "string", "enum": ["last_active","name"], "default": "last_active", "description": "Result ordering. Default 'last_active' => most-recently-active-first (newest cached message first); 'name' => A-Z by title (untitled chats last)."},
     "chat_type":            {"type": ["string","null"], "enum": ["direct","group","newsletter","community",null], "description": "Filter to a single chat type."}
   },
   "additionalProperties": false
@@ -118,7 +118,6 @@ func handleListChats(ctx context.Context, store *cache.Store, in listChatsInput)
 	}
 
 	var (
-		query    string
 		params   []any
 		where    string
 		whereKey = "WHERE"
@@ -145,32 +144,17 @@ func handleListChats(ctx context.Context, store *cache.Store, in listChatsInput)
 		}
 	}
 
-	orderBy := "c.last_message_ts DESC, c.jid ASC"
+	orderBy := chatActivityTS + " DESC, c.jid ASC"
 	if sortBy == "name" {
 		orderBy = "CASE WHEN c.name = '' THEN 1 ELSE 0 END, c.name ASC, c.jid ASC"
 	}
 
-	if include {
-		query = fmt.Sprintf(`
-SELECT c.jid, c.name, c.is_group, c.chat_type, c.last_message_ts,
-       COALESCE(m.body, ''), COALESCE(m.id, ''), COALESCE(m.sender_jid, ''),
-       COALESCE(m.is_from_me, 0), CASE WHEN m.id IS NULL THEN 0 ELSE 1 END
-FROM chats c
-LEFT JOIN messages m
-       ON m.chat_jid = c.jid
-      AND m.ts = c.last_message_ts
+	query := fmt.Sprintf(`
+SELECT c.jid, c.name, c.is_group, c.chat_type, `+lastMessageColumns+`
+FROM chats c`+lastMessageJoin+`
 %s
 ORDER BY %s
 LIMIT ? OFFSET ?`, where, orderBy)
-	} else {
-		query = fmt.Sprintf(`
-SELECT c.jid, c.name, c.is_group, c.chat_type, c.last_message_ts,
-       '', '', '', 0, 0
-FROM chats c
-%s
-ORDER BY %s
-LIMIT ? OFFSET ?`, where, orderBy)
-	}
 	params = append(params, limit, offset)
 
 	rows, err := store.DB().QueryContext(ctx, query, params...)
@@ -197,6 +181,33 @@ LIMIT ? OFFSET ?`, where, orderBy)
 	}
 	return out, nil
 }
+
+// lastMessageJoin attaches each chat's newest stored message as `m`: the
+// highest ts, with the largest id breaking a same-second tie so the choice is
+// stable. It deliberately does not match on chats.last_message_ts — that
+// column can be ahead of every stored row (an event we don't surface as a
+// message, a group's creation time), and an exact-ts join then finds nothing.
+// The subquery is one probe of idx_messages_chat_ts per chat.
+const lastMessageJoin = `
+LEFT JOIN messages m
+       ON m.chat_jid = c.jid
+      AND m.id = (SELECT lm.id FROM messages lm
+                  WHERE lm.chat_jid = c.jid
+                  ORDER BY lm.ts DESC, lm.id DESC
+                  LIMIT 1)`
+
+// chatActivityTS is the time a chat was last active: its newest stored
+// message, or chats.last_message_ts for a chat with no stored messages (a
+// group joined but never synced, say). Every chat reader orders and reports
+// last_message_time by it, so the time shown always matches the preview.
+const chatActivityTS = `COALESCE(m.ts, c.last_message_ts)`
+
+// lastMessageColumns is the column list that pairs with lastMessageJoin:
+// activity time, preview body/id/sender/is_from_me, and whether a stored
+// message was found. Scan order matches buildChatDTO's arguments.
+const lastMessageColumns = chatActivityTS + `,
+       COALESCE(m.body, ''), COALESCE(m.id, ''), COALESCE(m.sender_jid, ''),
+       COALESCE(m.is_from_me, 0), CASE WHEN m.id IS NULL THEN 0 ELSE 1 END`
 
 // buildChatDTO converts DB columns into the JSON envelope used by every
 // chat-returning tool. includeLast controls whether the `last_*` fields

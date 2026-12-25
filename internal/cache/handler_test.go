@@ -1034,3 +1034,125 @@ func TestGetContactPresence_UnobservedIsZeroValue(t *testing.T) {
 		}
 	}
 }
+
+// chatLastTS reads a chat's last_message_ts, failing when the row is missing.
+func chatLastTS(t *testing.T, store *Store, jid string) int64 {
+	t.Helper()
+	var ts int64
+	if err := store.DB().QueryRowContext(context.Background(),
+		`SELECT last_message_ts FROM chats WHERE jid = ?`, jid).Scan(&ts); err != nil {
+		t.Fatalf("scan chat %s: %v", jid, err)
+	}
+	return ts
+}
+
+func TestHandleEvent_UnstoredEnvelopeDoesNotAdvanceChat(t *testing.T) {
+	ingest, store := newTestIngestor(t)
+
+	chat := mustParseJID(t, "1234567890@s.whatsapp.net")
+	msgTS := time.Unix(1_700_000_000, 0).UTC()
+	ingest.HandleEvent(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chat, Sender: chat},
+			ID:            "wamid.STORED",
+			Timestamp:     msgTS,
+		},
+		Message: &waE2E.Message{Conversation: proto.String("hello")},
+	})
+
+	// An envelope kind we don't surface produces no row, so the chat must
+	// keep pointing at the message it can actually show.
+	ingest.HandleEvent(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chat, Sender: chat},
+			ID:            "wamid.UNSURFACED",
+			Timestamp:     msgTS.Add(time.Hour),
+		},
+		Message: &waE2E.Message{},
+	})
+
+	if got := chatLastTS(t, store, chat.String()); got != msgTS.Unix() {
+		t.Errorf("last_message_ts = %d, want %d (unchanged by the unstored envelope)", got, msgTS.Unix())
+	}
+}
+
+func TestHandleEvent_UnstoredEnvelopeStillCreatesChat(t *testing.T) {
+	ingest, store := newTestIngestor(t)
+
+	chat := mustParseJID(t, "1234567890@s.whatsapp.net")
+	ingest.HandleEvent(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: chat, Sender: chat},
+			ID:            "wamid.UNSURFACED",
+			Timestamp:     time.Unix(1_700_000_000, 0),
+		},
+		Message: &waE2E.Message{},
+	})
+
+	if got := chatLastTS(t, store, chat.String()); got != 0 {
+		t.Errorf("last_message_ts = %d, want 0 for a chat with no stored message", got)
+	}
+}
+
+func TestHandleEvent_HistorySync_OnlyStoredMessagesAdvanceChat(t *testing.T) {
+	ingest, store := newTestIngestor(t)
+
+	chat := mustParseJID(t, "1234567890@s.whatsapp.net")
+	storedTS := uint64(1_700_000_000)
+	msg := func(id string, ts uint64, m *waE2E.Message) *waHistorySync.HistorySyncMsg {
+		return &waHistorySync.HistorySyncMsg{Message: &waWeb.WebMessageInfo{
+			Key:              &waCommon.MessageKey{ID: proto.String(id), RemoteJID: proto.String(chat.String())},
+			MessageTimestamp: proto.Uint64(ts),
+			Message:          m,
+		}}
+	}
+	ingest.HandleEvent(&events.HistorySync{Data: &waHistorySync.HistorySync{
+		Conversations: []*waHistorySync.Conversation{{
+			ID: proto.String(chat.String()),
+			Messages: []*waHistorySync.HistorySyncMsg{
+				// Newer, but neither becomes a row: no content, and a kind we
+				// don't surface.
+				msg("wamid.EMPTY", storedTS+300, nil),
+				msg("wamid.UNSURFACED", storedTS+200, &waE2E.Message{}),
+				msg("wamid.STORED", storedTS, &waE2E.Message{Conversation: proto.String("kept")}),
+			},
+		}},
+	}})
+
+	if got := chatLastTS(t, store, chat.String()); got != int64(storedTS) {
+		t.Errorf("last_message_ts = %d, want %d (newest stored message)", got, storedTS)
+	}
+}
+
+func TestHandleEvent_GroupInfoDoesNotAdvanceChat(t *testing.T) {
+	ingest, store := newTestIngestor(t)
+
+	group := mustParseJID(t, "120363000000000000@g.us")
+	msgTS := time.Unix(1_700_000_000, 0).UTC()
+	ingest.HandleEvent(&events.Message{
+		Info: types.MessageInfo{
+			MessageSource: types.MessageSource{Chat: group, Sender: mustParseJID(t, "1112223333@s.whatsapp.net"), IsGroup: true},
+			ID:            "wamid.G1",
+			Timestamp:     msgTS,
+		},
+		Message: &waE2E.Message{Conversation: proto.String("hi all")},
+	})
+
+	ingest.HandleEvent(&events.GroupInfo{
+		JID:       group,
+		Name:      &types.GroupName{Name: "Renamed"},
+		Timestamp: msgTS.Add(time.Hour),
+	})
+
+	if got := chatLastTS(t, store, group.String()); got != msgTS.Unix() {
+		t.Errorf("last_message_ts = %d, want %d (unchanged by the group-info event)", got, msgTS.Unix())
+	}
+	var name string
+	if err := store.DB().QueryRowContext(context.Background(),
+		`SELECT name FROM chats WHERE jid = ?`, group.String()).Scan(&name); err != nil {
+		t.Fatalf("scan name: %v", err)
+	}
+	if name != "Renamed" {
+		t.Errorf("name = %q, want Renamed", name)
+	}
+}

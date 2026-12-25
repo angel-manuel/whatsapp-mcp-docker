@@ -165,15 +165,17 @@ func mirrorOutboundRow(ctx context.Context, store *cache.Store, to types.JID, ms
 	if store == nil {
 		return nil
 	}
+	// Message first: the chat's activity time only advances once the row it
+	// points at is stored.
+	if err := store.InsertMessage(ctx, msg); err != nil {
+		return fmt.Errorf("insert message: %w", err)
+	}
 	if err := store.UpsertChat(ctx, cache.Chat{
 		JID:           msg.ChatJID,
 		IsGroup:       to.Server == types.GroupServer,
 		LastMessageTS: msg.Timestamp,
 	}); err != nil {
 		return fmt.Errorf("upsert chat: %w", err)
-	}
-	if err := store.InsertMessage(ctx, msg); err != nil {
-		return fmt.Errorf("insert message: %w", err)
 	}
 	return nil
 }

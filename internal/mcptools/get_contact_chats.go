@@ -43,7 +43,7 @@ type getContactChatsInput struct {
 //   - `contact_jid` (required) is a person's identity (phone JID or @lid),
 //     distinct from a chat key (chat_jid).
 //   - Pagination is `limit` (1–200, default 20) + `page` (0-based).
-//   - Always ordered most-recent-first (last_message_ts DESC); there is no
+//   - Always ordered most-recent-first (newest cached message first); there is no
 //     sort parameter.
 //
 // Intended tool description:
@@ -108,15 +108,12 @@ func handleGetContactChats(ctx context.Context, store *cache.Store, in getContac
 	//  - the direct chat keyed on the contact jid, OR
 	//  - any chat (direct or group) where the contact is a recorded sender.
 	query := `
-SELECT c.jid, c.name, c.is_group, c.chat_type, c.last_message_ts,
-       COALESCE(m.body, ''), COALESCE(m.id, ''), COALESCE(m.sender_jid, ''),
-       COALESCE(m.is_from_me, 0), CASE WHEN m.id IS NULL THEN 0 ELSE 1 END,
+SELECT c.jid, c.name, c.is_group, c.chat_type, ` + lastMessageColumns + `,
        ` + chatContactNameColumns + `
-FROM chats c
-LEFT JOIN messages m ON m.chat_jid = c.jid AND m.ts = c.last_message_ts` + chatContactJoins + `
+FROM chats c` + lastMessageJoin + chatContactJoins + `
 WHERE c.jid = ?
    OR EXISTS (SELECT 1 FROM messages mm WHERE mm.chat_jid = c.jid AND mm.sender_jid = ?)
-ORDER BY c.last_message_ts DESC, c.jid ASC
+ORDER BY ` + chatActivityTS + ` DESC, c.jid ASC
 LIMIT ? OFFSET ?`
 	rows, err := store.DB().QueryContext(ctx, query, jid, jid, limit, offset)
 	if err != nil {

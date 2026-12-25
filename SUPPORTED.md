@@ -110,6 +110,14 @@ backfills the reactions attached to each synced message. Our own reactions are
 stored under a canonical empty sender so the live, history-sync, and
 `send_reaction` paths cannot produce duplicate rows.
 
+More generally, `chats.last_message_ts` only advances when a message row is
+stored — an envelope kind we don't surface, a skipped history-sync entry, or
+a group-info change leaves it alone. The chat tools don't depend on it for a
+chat that has messages: the last-message preview, `last_message_time` and
+the `last_active` order all come from the newest stored message (highest
+`ts`, largest id on a same-second tie). The column is only a fallback for
+chats with no stored messages, such as a group joined but never synced.
+
 Media envelopes additionally persist `media_direct_path` (migration `004`),
 which is what `download_media` needs to re-request the CDN object after the
 pre-signed `media_url` expires. It is captured at ingest and cannot be

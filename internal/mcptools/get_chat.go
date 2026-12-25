@@ -73,13 +73,8 @@ func handleGetChat(ctx context.Context, store *cache.Store, in getChatInput) (an
 		hasMessage                       int
 	)
 	query := `
-SELECT c.name, c.is_group, c.chat_type, c.last_message_ts,
-       COALESCE(m.body, ''), COALESCE(m.id, ''), COALESCE(m.sender_jid, ''),
-       COALESCE(m.is_from_me, 0), CASE WHEN m.id IS NULL THEN 0 ELSE 1 END
-FROM chats c
-LEFT JOIN messages m
-       ON m.chat_jid = c.jid
-      AND m.ts = c.last_message_ts
+SELECT c.name, c.is_group, c.chat_type, ` + lastMessageColumns + `
+FROM chats c` + lastMessageJoin + `
 WHERE c.jid = ?`
 	err := store.DB().QueryRowContext(ctx, query, in.ChatJID).Scan(
 		&name, &isGroup, &chatType, &ts, &body, &id, &sender, &isFromMe, &hasMessage,
