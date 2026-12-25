@@ -157,6 +157,19 @@ func (c *Client) FetchAppState(ctx context.Context, name appstate.WAPatchName, f
 	return wm.FetchAppState(ctx, name, fullSync, onlyIfNotSynced)
 }
 
+// GetAllContacts returns every contact whatsmeow holds in its own store:
+// address book names from app-state sync and push names from history sync
+// and messages. It reads the local store only, so it works while the
+// socket is down, but needs a paired device. Used by the cache ingestor
+// and by cache_sync's contacts stage.
+func (c *Client) GetAllContacts(ctx context.Context) (map[types.JID]types.ContactInfo, error) {
+	wm := c.snapshotWM()
+	if wm == nil || wm.Store == nil || wm.Store.ID == nil || wm.Store.Contacts == nil {
+		return nil, ErrNotPaired
+	}
+	return wm.Store.Contacts.GetAllContacts(ctx)
+}
+
 // snapshotWM returns the underlying whatsmeow client under lock. Nil is
 // returned when the client has not been opened (or is mid-close).
 func (c *Client) snapshotWM() *whatsmeow.Client {

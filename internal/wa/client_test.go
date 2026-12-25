@@ -212,6 +212,13 @@ func TestConnectReturnsErrNotPairedWhenUnpaired(t *testing.T) {
 	}
 }
 
+func TestGetAllContactsReturnsErrNotPairedWhenUnpaired(t *testing.T) {
+	c := newTestClient(t)
+	if _, err := c.GetAllContacts(context.Background()); !errors.Is(err, ErrNotPaired) {
+		t.Fatalf("GetAllContacts on fresh dir: want ErrNotPaired, got %v", err)
+	}
+}
+
 func TestEventHookReceivesRawEvents(t *testing.T) {
 	hook := make(chan any, 4)
 	c, err := Open(context.Background(), Config{

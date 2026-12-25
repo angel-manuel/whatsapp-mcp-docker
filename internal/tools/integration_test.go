@@ -83,6 +83,7 @@ type mockWA struct {
 	fetchAppStateErr      error
 	appStateCalls         int
 	appStateHook          func(name appstate.WAPatchName) // optional, fires per call
+	storedContacts        map[types.JID]types.ContactInfo // whatsmeow's contact store
 
 	// Account-mutation surface (set_status_message, the presence tools, the
 	// disappearing timers, mark_read). Each call records what was forwarded
@@ -350,6 +351,10 @@ func (m *mockWA) FetchAppState(_ context.Context, name appstate.WAPatchName, _, 
 		m.appStateHook(name)
 	}
 	return m.fetchAppStateErr
+}
+
+func (m *mockWA) GetAllContacts(context.Context) (map[types.JID]types.ContactInfo, error) {
+	return m.storedContacts, nil
 }
 
 // Confirm the mock satisfies the tools.WAClient interface at compile time.
@@ -1157,6 +1162,10 @@ func TestCacheSync_KicksOffAndStatusReports(t *testing.T) {
 		subscribedNewsletters: []*types.NewsletterMetadata{
 			{ID: nlJID, ThreadMeta: types.NewsletterThreadMetadata{Name: types.NewsletterText{Text: "Briefs"}}},
 		},
+		storedContacts: map[types.JID]types.ContactInfo{
+			types.NewJID("34600111222", types.DefaultUserServer): {Found: true, FullName: "Zelda Address", PushName: "zpush"},
+			types.NewJID("34600333444", types.DefaultUserServer): {Found: true, PushName: "Only Push"},
+		},
 	}
 	h := newHarness(t, true, nil, mock)
 
@@ -1192,8 +1201,8 @@ func TestCacheSync_KicksOffAndStatusReports(t *testing.T) {
 		t.Errorf("status sync_id=%v, want %s", sync["sync_id"], syncID)
 	}
 	stages := sync["stages"].([]any)
-	if len(stages) != 3 {
-		t.Fatalf("stages len = %d, want 3", len(stages))
+	if len(stages) != 4 {
+		t.Fatalf("stages len = %d, want 4", len(stages))
 	}
 	groupsStage := stages[0].(map[string]any)
 	if groupsStage["name"] != "groups" || groupsStage["status"] != "done" || groupsStage["items"].(float64) != 1 {
@@ -1202,6 +1211,21 @@ func TestCacheSync_KicksOffAndStatusReports(t *testing.T) {
 	newslettersStage := stages[1].(map[string]any)
 	if newslettersStage["name"] != "newsletters" || newslettersStage["items"].(float64) != 1 {
 		t.Errorf("newsletters stage = %#v", newslettersStage)
+	}
+	contactsStage := stages[3].(map[string]any)
+	if contactsStage["name"] != "contacts" || contactsStage["status"] != "done" || contactsStage["items"].(float64) != 2 {
+		t.Errorf("contacts stage = %#v", contactsStage)
+	}
+
+	// The copied contacts are searchable by address book and by push name.
+	for _, q := range []string{"zelda", "only push"} {
+		res := callTool(t, h, "search_contacts", map[string]any{"query": q})
+		if res.IsError {
+			t.Fatalf("search_contacts %q: %+v", q, res)
+		}
+		if list, _ := structured(t, res)["contacts"].([]any); len(list) != 1 {
+			t.Errorf("search_contacts %q = %d contacts, want 1", q, len(list))
+		}
 	}
 
 	// Confirm the rows actually landed in the cache.

@@ -74,6 +74,7 @@ type WAClient interface {
 	GetJoinedGroups(ctx context.Context) ([]*types.GroupInfo, error)
 	GetSubscribedNewsletters(ctx context.Context) ([]*types.NewsletterMetadata, error)
 	FetchAppState(ctx context.Context, name appstate.WAPatchName, fullSync, onlyIfNotSynced bool) error
+	GetAllContacts(ctx context.Context) (map[types.JID]types.ContactInfo, error)
 
 	// Pairing surface — used by the pairing_start and pairing_complete
 	// MCP tools. The lifecycle is owned by *wa.Client; this interface

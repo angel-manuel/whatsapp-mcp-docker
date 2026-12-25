@@ -171,7 +171,7 @@ func Register(reg *mcp.Registry, deps Deps) error {
 		},
 		{
 			Name:        "cache_sync",
-			Description: "Trigger reconciliation of the local cache against authoritative whatsmeow endpoints (joined groups, subscribed newsletters, app state). Returns immediately with a sync_id; per-stage progress is reported by cache_sync_status.",
+			Description: "Trigger reconciliation of the local cache against authoritative whatsmeow endpoints (joined groups, subscribed newsletters, app state, and the contacts whatsmeow has stored). Returns immediately with a sync_id; per-stage progress is reported by cache_sync_status.",
 			InputSchema: cacheSyncSchema,
 			Handler:     cacheSyncHandler(deps),
 		},

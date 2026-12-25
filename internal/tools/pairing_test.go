@@ -101,6 +101,10 @@ func (f *fakeWA) FetchAppState(context.Context, appstate.WAPatchName, bool, bool
 	return nil
 }
 
+func (f *fakeWA) GetAllContacts(context.Context) (map[types.JID]types.ContactInfo, error) {
+	return nil, nil
+}
+
 func (f *fakeWA) StartPairing(context.Context, string) (<-chan wa.PairEvent, error) {
 	if f.startErr != nil {
 		return nil, f.startErr

@@ -30,6 +30,15 @@ type fakeSyncWA struct {
 	appStateErr    error
 	appStateCalls  int
 	ingestor       *Ingestor
+	contacts       map[types.JID]types.ContactInfo
+	contactsErr    error
+}
+
+func (f *fakeSyncWA) GetAllContacts(_ context.Context) (map[types.JID]types.ContactInfo, error) {
+	if f.contactsErr != nil {
+		return nil, f.contactsErr
+	}
+	return f.contacts, nil
 }
 
 func (f *fakeSyncWA) IsLoggedIn() bool { return f.loggedIn }
@@ -97,6 +106,9 @@ func TestSyncOrchestrator_RunsAllStages(t *testing.T) {
 			{ID: nlJID, ThreadMeta: types.NewsletterThreadMetadata{Name: types.NewsletterText{Text: "Brief"}}},
 		},
 		ingestor: ingestor,
+		contacts: map[types.JID]types.ContactInfo{
+			types.NewJID("34600111222", types.DefaultUserServer): {Found: true, FullName: "Ana Book"},
+		},
 	}
 
 	report, started, err := orch.Start(wa)
@@ -129,8 +141,8 @@ func TestSyncOrchestrator_RunsAllStages(t *testing.T) {
 	if report.Status != SyncStatusDone {
 		t.Fatalf("status=%s error=%q stages=%+v", report.Status, report.Error, report.Stages)
 	}
-	if len(report.Stages) != 3 {
-		t.Fatalf("stages len = %d, want 3", len(report.Stages))
+	if len(report.Stages) != 4 {
+		t.Fatalf("stages len = %d, want 4", len(report.Stages))
 	}
 	for _, s := range report.Stages {
 		if s.Status != StageStatusDone {
@@ -149,6 +161,9 @@ func TestSyncOrchestrator_RunsAllStages(t *testing.T) {
 	// app_state fires 2 events per FetchAppState call * 4 patches = 8.
 	if report.Stages[2].Items != 8 {
 		t.Errorf("app_state items = %d, want 8", report.Stages[2].Items)
+	}
+	if report.Stages[3].Name != stageContacts || report.Stages[3].Items != 1 {
+		t.Errorf("contacts stage = %+v, want 1 item", report.Stages[3])
 	}
 
 	// Verify rows actually landed in the cache.

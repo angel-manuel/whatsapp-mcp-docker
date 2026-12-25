@@ -114,11 +114,21 @@ ON CONFLICT(jid) DO UPDATE SET unread_count = excluded.unread_count, updated_at 
 // arrive piecemeal (PushName from a message, FullName from a contact-action
 // sync) and each channel should only set what it knows.
 func (s *Store) UpsertContact(ctx context.Context, c Contact) error {
+	return upsertContact(ctx, s.db, c)
+}
+
+// execer is the write surface shared by *DB and *Tx, so a statement can
+// run on its own or inside a batch transaction.
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func upsertContact(ctx context.Context, db execer, c Contact) error {
 	if c.JID == "" {
 		return errors.New("cache: UpsertContact: JID required")
 	}
 	now := time.Now().Unix()
-	_, err := s.db.ExecContext(ctx, `
+	_, err := db.ExecContext(ctx, `
 INSERT INTO contacts (jid, push_name, business_name, first_name, full_name, updated_at)
 VALUES (?, ?, ?, ?, ?, ?)
 ON CONFLICT(jid) DO UPDATE SET
@@ -134,6 +144,38 @@ ON CONFLICT(jid) DO UPDATE SET
 		return fmt.Errorf("cache: upsert contact %s: %w", c.JID, err)
 	}
 	return nil
+}
+
+// UpsertContacts upserts every contact in one transaction, with the same
+// empty-does-not-overwrite rule as UpsertContact. Rows without a JID are
+// skipped. It returns how many rows were written.
+func (s *Store) UpsertContacts(ctx context.Context, contacts []Contact) (int, error) {
+	n := 0
+	err := s.inTx(ctx, func(tx *Tx) error {
+		for _, c := range contacts {
+			if c.JID == "" {
+				continue
+			}
+			if err := upsertContact(ctx, tx, c); err != nil {
+				return err
+			}
+			n++
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// CountContacts returns the number of cached contact rows.
+func (s *Store) CountContacts(ctx context.Context) (int, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM contacts`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("cache: count contacts: %w", err)
+	}
+	return n, nil
 }
 
 // UpsertJIDAlias records that a phone-number JID (…@s.whatsapp.net) and a
